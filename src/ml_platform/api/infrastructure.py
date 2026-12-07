@@ -1,18 +1,17 @@
 """
-api/infrastructure.py
-======================
 CDK construct for the Catalog API Fargate service.
 
 Resources provisioned:
   - Fargate TaskDefinition and Service (FastAPI)
   - Security group for the API
   - IAM role grants:
-      - scheduler:CreateSchedule, UpdateSchedule, DeleteSchedule
-      - iam:PassRole for the batch inference scheduler role
+      - iam:PassRole for the scheduler role
+    Schedule permissions are granted in component.py, on the schedule group.
 
-The API dynamically schedules batch inference via EventBridge Scheduler.
+The API dynamically schedules jobs via EventBridge Scheduler.
 """
 
+from pathlib import Path
 from typing import Any, cast
 
 from aws_cdk import (
@@ -25,12 +24,11 @@ from aws_cdk import (
     aws_secretsmanager as secretsmanager,
     aws_ssm as ssm,
 )
-from aws_cdk.aws_ecr_assets import DockerImageAsset
+from aws_cdk.aws_ecr_assets import DockerImageAsset, Platform
 from constructs import Construct
 
-from ml_platform.api.constants import TASK_CPU, TASK_MEMORY_MB
-from ml_platform.config import settings
-from ml_platform.constants import ROOT_DIR
+from ml_platform.api.constants import CONTAINER_NAME, TASK_CPU, TASK_MEMORY_MB
+from ml_platform.constants import APP_NAME, ROOT_DIR
 
 
 class ApiConstruct(Construct):
@@ -43,6 +41,7 @@ class ApiConstruct(Construct):
         scope: Construct,
         construct_id: str,
         *,
+        stage: str,
         cluster: ecs.Cluster,
         vpc: ec2.IVpc,
         rds_secret: secretsmanager.ISecret,
@@ -50,11 +49,14 @@ class ApiConstruct(Construct):
         training_task_role_arn: str,
         training_exec_role_arn: str,
         training_sg_id: str,
+        training_container: str,
         inference_task_arn: str,
         inference_task_role_arn: str,
         inference_exec_role_arn: str,
         inference_sg_id: str,
-        inference_scheduler_role_arn: str,
+        inference_container: str,
+        scheduler_role_arn: str,
+        schedule_group_name: str,
         mlflow_uri_param: ssm.StringParameter,
         alb_listener: elbv2.ApplicationListener,
         alb_sg: ec2.SecurityGroup,
@@ -64,7 +66,6 @@ class ApiConstruct(Construct):
 
         self.cluster = cluster
 
-        # ── Security Group ────────────────────────────────────────────────
         self.api_sg = ec2.SecurityGroup(
             self,
             "ApiSg",
@@ -73,19 +74,24 @@ class ApiConstruct(Construct):
             allow_all_outbound=True,
         )
 
-        # Allow inbound traffic from the ALB on port 8000
         self.api_sg.add_ingress_rule(
             peer=alb_sg,
             connection=ec2.Port.tcp(8000),
             description="Allow API access from ALB",
         )
 
-        # ── Task Definition ───────────────────────────────────────────────
+        dockerfile = "src/ml_platform/api/runtime/Dockerfile"
         api_image = DockerImageAsset(
             self,
             "ApiImage",
             directory=ROOT_DIR,
-            file="src/ml_platform/api/runtime/Dockerfile",
+            file=dockerfile,
+            # Fargate runs x86 here; a build on an ARM machine would not start
+            platform=Platform.LINUX_AMD64,
+            # CDK reads only the root .dockerignore, so the image's own list is passed
+            exclude=Path(ROOT_DIR, f"{dockerfile}.dockerignore")
+            .read_text()
+            .splitlines(),
         )
 
         self.task_definition = ecs.FargateTaskDefinition(
@@ -95,13 +101,12 @@ class ApiConstruct(Construct):
             memory_limit_mib=TASK_MEMORY_MB,
         )
 
-        db_name = ecs.Secret.from_secrets_manager(rds_secret, "dbname")
-        db_username = ecs.Secret.from_secrets_manager(rds_secret, "username")
-        db_password = ecs.Secret.from_secrets_manager(rds_secret, "password")
-        db_host = ecs.Secret.from_secrets_manager(rds_secret, "host")
-        db_port = ecs.Secret.from_secrets_manager(rds_secret, "port")
+        pgdatabase = ecs.Secret.from_secrets_manager(rds_secret, "dbname")
+        pguser = ecs.Secret.from_secrets_manager(rds_secret, "username")
+        pgpassword = ecs.Secret.from_secrets_manager(rds_secret, "password")
+        pghost = ecs.Secret.from_secrets_manager(rds_secret, "host")
+        pgport = ecs.Secret.from_secrets_manager(rds_secret, "port")
 
-        # Subnet string resolution
         private_subnets = ",".join(
             [
                 s.subnet_id
@@ -114,16 +119,22 @@ class ApiConstruct(Construct):
         log_group = aws_logs.LogGroup(
             self,
             "ApiLogGroup",
-            log_group_name=f"/ml-platform/{settings.stage}/api",
+            log_group_name=f"/{APP_NAME}/{stage}/api",
             removal_policy=RemovalPolicy.DESTROY,
             retention=aws_logs.RetentionDays.ONE_MONTH,
         )
 
         self.task_definition.add_container(
-            "ApiContainer",
+            CONTAINER_NAME,
             image=ecs.ContainerImage.from_docker_image_asset(api_image),
             environment={
-                "INFERENCE_SCHEDULER_ROLE_ARN": inference_scheduler_role_arn,
+                # Built at synth from APP_NAME and the stage
+                "SCHEDULE_GROUP": schedule_group_name,
+                # Set at synth by the job constructs: the container a run overrides
+                "TRAINING_CONTAINER": training_container,
+                "INFERENCE_CONTAINER": inference_container,
+                # Generated by AWS at deploy
+                "SCHEDULER_ROLE_ARN": scheduler_role_arn,
                 "ECS_CLUSTER_NAME": cluster.cluster_name,
                 "ECS_CLUSTER_ARN": cluster.cluster_arn,
                 "TRAINING_TASK_ARN": training_task_arn,
@@ -133,11 +144,13 @@ class ApiConstruct(Construct):
                 "PRIVATE_SUBNETS": private_subnets,
             },
             secrets={
-                "DB_USERNAME": db_username,
-                "DB_PASSWORD": db_password,
-                "DB_HOST": db_host,
-                "DB_PORT": db_port,
-                "DB_NAME": db_name,
+                # Secrets Manager (the RDS secret), read at container start
+                "PGUSER": pguser,
+                "PGPASSWORD": pgpassword,
+                "PGHOST": pghost,
+                "PGPORT": pgport,
+                "PGDATABASE": pgdatabase,
+                # SSM parameter, read at container start
                 "MLFLOW_TRACKING_URI": ecs.Secret.from_ssm_parameter(mlflow_uri_param),
             },
             logging=ecs.LogDrivers.aws_logs(
@@ -147,31 +160,12 @@ class ApiConstruct(Construct):
             port_mappings=[ecs.PortMapping(container_port=8000)],
         )
 
-        # Grant access to the RDS secret and MLflow URI param
-        exec_role = self.task_definition.execution_role
-        assert exec_role is not None
-        rds_secret.grant_read(exec_role)
-        mlflow_uri_param.grant_read(self.task_definition.task_role)
-
-        # Grant EventBridge Scheduler permissions to the API task role
-        cast(iam.Role, self.task_definition.task_role).add_to_policy(
-            iam.PolicyStatement(
-                sid="EventBridgeSchedulerPermissions",
-                actions=[
-                    "scheduler:CreateSchedule",
-                    "scheduler:UpdateSchedule",
-                    "scheduler:DeleteSchedule",
-                    "scheduler:GetSchedule",
-                ],
-                resources=["*"],  # Schedule ARNs are dynamic
-            )
-        )
         cast(iam.Role, self.task_definition.task_role).add_to_policy(
             iam.PolicyStatement(
                 sid="PassRoleForTasks",
                 actions=["iam:PassRole"],
                 resources=[
-                    inference_scheduler_role_arn,
+                    scheduler_role_arn,
                     training_task_role_arn,
                     training_exec_role_arn,
                     inference_task_role_arn,
@@ -183,11 +177,21 @@ class ApiConstruct(Construct):
             iam.PolicyStatement(
                 sid="RunAndDescribeTasks",
                 actions=["ecs:RunTask", "ecs:DescribeTasks"],
-                resources=["*"],  # Necessary for cluster-level RunTask execution
+                # Not yet scoped to the job task definitions (PRD 4.1)
+                resources=["*"],
+            )
+        )
+        cast(iam.Role, self.task_definition.task_role).add_to_policy(
+            iam.PolicyStatement(
+                sid="TagJobTasksOnLaunch",
+                actions=["ecs:TagResource"],
+                # Only as part of RunTask, which propagates the task
+                # definition's tags; ECS checks this on every account
+                resources=["*"],
+                conditions={"StringEquals": {"ecs:CreateAction": "RunTask"}},
             )
         )
 
-        # ── Fargate Service ───────────────────────────────────────────────
         self.api_service = ecs.FargateService(
             self,
             "ApiService",
@@ -204,19 +208,31 @@ class ApiConstruct(Construct):
             ),
         )
 
-        # Priority rule: route /v1/* to the Catalog API
-        alb_listener.add_targets(
-            "ApiTarget",
+        # Created here, not with alb_listener.add_targets, so they live in the
+        # stateless stack with the service; the listener stays stateful
+        target_group = elbv2.ApplicationTargetGroup(
+            self,
+            "ApiTargetGroup",
+            vpc=vpc,
             port=8000,
-            priority=10,
-            conditions=[elbv2.ListenerCondition.path_patterns(["/v1/*", "/docs*", "/openapi*"])],
+            protocol=elbv2.ApplicationProtocol.HTTP,
             targets=[
                 self.api_service.load_balancer_target(
-                    container_name="ApiContainer", container_port=8000
+                    container_name=CONTAINER_NAME, container_port=8000
                 )
             ],
             health_check=elbv2.HealthCheck(
                 path="/health",
                 healthy_http_codes="200-399",
             ),
+        )
+        elbv2.ApplicationListenerRule(
+            self,
+            "ApiListenerRule",
+            listener=alb_listener,
+            priority=10,
+            conditions=[
+                elbv2.ListenerCondition.path_patterns(["/v1/*", "/docs*", "/openapi*"])
+            ],
+            target_groups=[target_group],
         )

@@ -1,9 +1,14 @@
+# A stage of its own, so update tools see the pinned uv version
+FROM ghcr.io/astral-sh/uv:0.11.25 AS uv
+
 # ==============================================================================
 # STAGE 1: THE BUILDER
 # ==============================================================================
-FROM python:3.12-slim AS builder
+# Docker Hub's official image, mirrored on ECR Public, which rate-limits
+# anonymous pulls far less
+FROM public.ecr.aws/docker/library/python:3.12-slim AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=uv /uv /uvx /bin/
 ENV UV_COMPILE_BYTECODE=1
 ENV UV_NO_PROGRESS=1
 ENV UV_LINK_MODE=copy
@@ -24,7 +29,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ==============================================================================
 # STAGE 2: FINAL RUNTIME
 # ==============================================================================
-FROM python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim
 
 WORKDIR /app
 
@@ -34,10 +39,12 @@ COPY --from=builder /app/.venv /app/.venv
 # Activate virtual environment by default
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Fail the build if the image cannot import what it runs
+RUN python -c "import ml_platform.inference.batch.runtime.predict"
+
 # ECS agent injects env vars at runtime (see inference/infrastructure.py):
 #   FEATURE_BUCKET       — S3 bucket for Feast offline store
 #   ONLINE_TABLE         — DynamoDB table for Feast online store
-#   ARTIFACTS_BUCKET     — S3 bucket for MLflow artifacts / model registry
 #   MLFLOW_TRACKING_URI  — injected from SSM Parameter Store at task start
 #   PREDICTIONS_PREFIX   — S3 URI prefix for batch prediction output
 CMD ["ml-platform-predict"]

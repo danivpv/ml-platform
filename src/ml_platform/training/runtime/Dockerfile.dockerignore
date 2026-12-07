@@ -1,0 +1,19 @@
+# Read by Docker for this Dockerfile, and passed by its DockerImageAsset to CDK,
+# which reads only the root .dockerignore. Everything is left out, then each
+# path this container reads is added back.
+*
+
+# Dependencies and package metadata
+!pyproject.toml
+!uv.lock
+!.python-version
+!src/ml_platform/**/__init__.py
+
+# Code shared by containers
+!src/ml_platform/runtime/**
+
+# This container's code, with its Dockerfile and this file
+!src/ml_platform/training/runtime/**
+
+# Build caches
+**/__pycache__

@@ -1,37 +1,20 @@
-"""
-tests/unit/test_schemas.py
-===========================
-Unit tests for runtime Pydantic schemas and the Trainer protocol.
-
-These tests verify:
-  1. EntityRow validates correctly and rejects bad input.
-  2. PredictionRecord validates correctly and rejects bad input.
-  3. SklearnTrainer satisfies the Trainer protocol (isinstance check).
-  4. SklearnTrainer.fit() trains without error on synthetic data.
-  5. PyTorchTrainer raises NotImplementedError on both methods.
-  6. TrainingConfig and InferenceConfig read from environment variables.
-
-No AWS credentials, no Feast, no MLflow server required.
-Imports come from src/ml_platform/common/ — which is on sys.path via the
-src/ layout recognised by uv/pytest (pyproject.toml build backend = uv_build).
-
-Run:  uv run pytest tests/unit/test_schemas.py -v
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pandas as pd
 import pytest
+from feast.repo_config import load_repo_config
+from pydantic import ValidationError
 
-from ml_platform.feature_store.runtime.config import FeastRepoConfig
+import ml_platform.feature_store.feature_repo as feature_repo_pkg
+from ml_platform.feature_store.feature_repo.config import FeastRepoConfig
 from ml_platform.inference.batch.runtime.config import InferenceConfig
 from ml_platform.inference.batch.runtime.models import PredictionRecord
+from ml_platform.runtime.feature_store import FeatureStoreConfig, repo_config
 from ml_platform.training.runtime.config import TrainingConfig
 from ml_platform.training.runtime.models import EntityRow
-
-# ── Fixtures ───────────────────────────────────────────────────────────────
 
 
 @pytest.fixture()
@@ -58,9 +41,6 @@ def synthetic_y() -> pd.Series:
     return pd.Series([0, 0, 1, 0, 1], name="churned")
 
 
-# ── EntityRow ──────────────────────────────────────────────────────────────
-
-
 class TestEntityRow:
     def test_valid_construction(self, now_utc: datetime) -> None:
         row = EntityRow(entity_id="cust-001", event_timestamp=now_utc)
@@ -82,25 +62,16 @@ class TestEntityRow:
         assert isinstance(row.event_timestamp, datetime)
 
     def test_missing_entity_id_raises(self, now_utc: datetime) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             EntityRow.model_validate({"event_timestamp": now_utc})
 
     def test_missing_timestamp_raises(self) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             EntityRow.model_validate({"entity_id": "cust-004"})
 
     def test_invalid_timestamp_raises(self) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             EntityRow(entity_id="cust-005", event_timestamp="not-a-date")  # type: ignore  # testing pydantic rejection
-
-
-# ── PredictionRecord ───────────────────────────────────────────────────────
 
 
 class TestPredictionRecord:
@@ -127,8 +98,6 @@ class TestPredictionRecord:
         assert rec.score == 1.0
 
     def test_missing_score_raises(self, now_utc: datetime) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             PredictionRecord.model_validate(
                 {
@@ -152,65 +121,74 @@ class TestPredictionRecord:
         assert restored.score == pytest.approx(rec.score)
 
 
-# ── TrainingConfig / InferenceConfig ──────────────────────────────────────
-
-
 class TestTrainingConfig:
     def test_loads_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("FEATURE_BUCKET", "test-feature-bucket")
-        monkeypatch.setenv("ONLINE_TABLE", "test-online-table")
-        monkeypatch.setenv("ARTIFACTS_BUCKET", "test-artifacts-bucket")
         monkeypatch.setenv("MLFLOW_TRACKING_URI", "file:///tmp/mlruns")
+        monkeypatch.setenv("MODEL_NAME", "churn_model")
 
-        config = TrainingConfig()  # type: ignore  # pydantic-settings reads from env
-        assert config.feature_bucket == "test-feature-bucket"
-        assert config.online_table == "test-online-table"
-        assert config.artifacts_bucket == "test-artifacts-bucket"
+        config = TrainingConfig()  # type: ignore
+        assert config.model_name == "churn_model"
         assert config.mlflow_tracking_uri == "file:///tmp/mlruns"
 
     def test_missing_env_var_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Missing required env var raises a pydantic ValidationError at startup."""
-        from pydantic import ValidationError
-
-        # Remove all required env vars so TrainingConfig construction fails.
-        for var in (
-            "FEATURE_BUCKET",
-            "ONLINE_TABLE",
-            "ARTIFACTS_BUCKET",
-            "MLFLOW_TRACKING_URI",
-        ):
+        for var in ("MLFLOW_TRACKING_URI", "MODEL_NAME"):
             monkeypatch.delenv(var, raising=False)
 
-        with pytest.raises((ValidationError, Exception)):
-            TrainingConfig()  # type: ignore  # pydantic-settings reads from env
+        with pytest.raises(ValidationError):
+            TrainingConfig()  # type: ignore
 
 
 class TestInferenceConfig:
-    def test_inherits_training_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("FEATURE_BUCKET", "test-feature-bucket")
-        monkeypatch.setenv("ONLINE_TABLE", "test-online-table")
-        monkeypatch.setenv("ARTIFACTS_BUCKET", "test-artifacts-bucket")
+    def test_loads_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MLFLOW_TRACKING_URI", "file:///tmp/mlruns")
         monkeypatch.setenv("PREDICTIONS_PREFIX", "s3://test-bucket/predictions/")
-        monkeypatch.setenv("DATABASE_URL", "sqlite:///test.db")
+        monkeypatch.setenv("FEATURE_REFS", "customer_features:age")
+        monkeypatch.setenv("MODEL_NAME", "churn_model")
 
-        config = InferenceConfig()  # type: ignore  # pydantic-settings reads from env
-        assert config.feature_bucket == "test-feature-bucket"
+        config = InferenceConfig()  # type: ignore
+        assert config.model_name == "churn_model"
         assert config.predictions_prefix == "s3://test-bucket/predictions/"
 
     def test_missing_predictions_prefix_raises(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from pydantic import ValidationError
-
-        monkeypatch.setenv("FEATURE_BUCKET", "test-feature-bucket")
-        monkeypatch.setenv("ONLINE_TABLE", "test-online-table")
-        monkeypatch.setenv("ARTIFACTS_BUCKET", "test-artifacts-bucket")
         monkeypatch.setenv("MLFLOW_TRACKING_URI", "file:///tmp/mlruns")
+        monkeypatch.setenv("FEATURE_REFS", "customer_features:age")
+        monkeypatch.setenv("MODEL_NAME", "churn_model")
         monkeypatch.delenv("PREDICTIONS_PREFIX", raising=False)
 
-        with pytest.raises((ValidationError, Exception)):
-            InferenceConfig()  # type: ignore  # pydantic-settings reads from env
+        with pytest.raises(ValidationError):
+            InferenceConfig()  # type: ignore
+
+
+class TestFeatureStoreConfig:
+    @pytest.fixture()
+    def env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("FEATURE_BUCKET", "test-feature-bucket")
+        monkeypatch.setenv("ONLINE_TABLE", "test-online-table")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+
+    def test_loads_from_env(self, env: None) -> None:
+        config = FeatureStoreConfig()  # type: ignore
+        assert config.feature_bucket == "test-feature-bucket"
+        assert config.online_table == "test-online-table"
+
+    def test_matches_the_feature_repo_yaml(self, env: None) -> None:
+        """The jobs' client and `feast apply` must address the same store."""
+        repo_path = Path(feature_repo_pkg.__file__).parent
+        applied = load_repo_config(repo_path, repo_path / "feature_store.yaml")
+        client = repo_config(FeatureStoreConfig())  # type: ignore
+
+        assert client.project == applied.project
+        assert client.provider == applied.provider
+        assert client.registry == applied.registry
+        assert client.online_store == applied.online_store
+        assert type(client.offline_store) is type(applied.offline_store)
+        assert (
+            client.entity_key_serialization_version
+            == applied.entity_key_serialization_version
+        )
 
 
 class TestFeastRepoConfig:

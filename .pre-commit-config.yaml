@@ -1,0 +1,22 @@
+# Git hooks that run the Makefile's own checks, so they use the tool versions in
+# uv.lock and can never disagree with `make check`. They only check; `make
+# lint-fix` fixes. ty runs at push only: it needs the Makefile's two
+# environments (CDK and containers), which conflict.
+default_install_hook_types: [pre-commit, pre-push]
+repos:
+  - repo: local
+    hooks:
+      - id: make-lint
+        name: make lint (Ruff, import contracts)
+        entry: make lint
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: make-check
+        name: make check
+        entry: make check
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

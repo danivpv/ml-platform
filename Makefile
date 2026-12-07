@@ -1,64 +1,65 @@
-# ── Profile ───────────────────────────────────────────────────────────────────
-# Override on the CLI: make deploy AWS_PROFILE=production
-AWS_PROFILE ?= default
-
-# Export so all child processes (cdk, aws cli) inherit the profile
-export AWS_PROFILE
-
-.PHONY: lint type-check test docker-build docker-test docker-compose-up \
-		docker-compose-down deploy deploy-stateful deploy-stateless clean
+.PHONY: up down reset seed hooks check lint lint-fix type-check test docker-test \
+		synth deploy-dev deploy-prod destroy-dev clean
 
 # ── Quality ───────────────────────────────────────────────────────────────────
 
+check: lint type-check test
+
 lint:
+	uv run ruff check
+	uv run ruff format --check
+	uv run lint-imports
+
+lint-fix:
 	uv run ruff check --fix
 	uv run ruff format
 
+hooks:
+	uv run pre-commit install
+
 type-check:
-	uv run --group infra ty check src/ml_platform/*/infrastructure.py src/ml_platform/component.py app.py src/ml_platform/*.py --verbose
-	uv run --group inference-training ty check src/ml_platform/{inference/batch,training,feature_store}/runtime --verbose
-	uv run --group mlflow ty check src/ml_platform/experiment_tracking/runtime --verbose
-	uv run --group api ty check src/ml_platform/api/runtime --verbose
+	uv run --group infra ty check app.py config.py 'src/ml_platform/*.py' 'src/**/infrastructure.py' 'src/**/constants.py'
+	uv run --group api --group mlflow --group inference-training ty check 'src/**/runtime' src/ml_platform/feature_store/feature_repo scripts
 
 test:
-	uv run --group infra pytest --ignore=cdk.out tests/unit/{test_experiment_tracking,test_feature_store,test_inference,test_monitoring,test_training}.py
+	uv run --group infra pytest tests/unit --ignore=tests/unit/test_schemas.py
+	uv run --group api pytest tests/api
 	uv run --group inference-training pytest --ignore=cdk.out tests/unit/test_schemas.py
 
 # ── Docker ────────────────────────────────────────────────────────────────────
 
-docker-build:
-	docker build -f src/ml_platform/experiment_tracking/runtime/Dockerfile -t ml-platform/mlflow:latest .
-	docker build -f src/ml_platform/training/runtime/Dockerfile -t ml-platform/training:latest .
-	docker build -f src/ml_platform/inference/batch/runtime/Dockerfile -t ml-platform/inference:latest .
-	docker build -f src/ml_platform/api/runtime/Dockerfile -t ml-platform/api:latest .
+up:
+	docker compose --env-file .env.local --profile jobs create --build training inference
+	docker compose --env-file .env.local up --build --watch
+
+down:
+	docker compose --env-file .env.local --profile jobs down --remove-orphans
+
+reset:
+	docker compose --env-file .env.local --profile jobs down --remove-orphans --volumes
+
+seed:
+	docker compose --env-file .env.local --profile jobs run --rm seed
 
 docker-test:
-	docker build -t api-test -f src/ml_platform/api/runtime/Dockerfile .
-
-docker-compose-up:
-	docker-compose up -d
-
-docker-compose-down:
-	docker-compose down -v
+	docker compose --env-file .env.local --profile jobs build $(MODULE)
 
 # ── CDK ───────────────────────────────────────────────────────────────────────
 
 synth:
-	uv run --group infra cdk synth --profile $(AWS_PROFILE)
+	uv run --group infra cdk synth
 
-deploy-stateful:
-	uv run --group infra cdk deploy MLPlatformStateful --require-approval never --profile $(AWS_PROFILE)
+deploy-dev:
+	uv run --group infra cdk deploy "dev/*" --require-approval never
 
-deploy-stateless:
-	uv run --group infra cdk deploy MLPlatformStateless --require-approval never --profile $(AWS_PROFILE)
+deploy-prod:
+	uv run --group infra cdk deploy "prod/*"
 
-deploy:
-	uv run --group infra cdk deploy --all --require-approval never --profile $(AWS_PROFILE)
-
-destroy:
-	uv run --group infra cdk destroy --all --profile $(AWS_PROFILE)
+destroy-dev:
+	uv run --group infra cdk destroy "dev/*"
 
 # ── Cleanup ───────────────────────────────────────────────────────────────────
+
 clean:
 	rm -rf cdk.out
 	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true

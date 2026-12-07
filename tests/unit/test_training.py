@@ -1,18 +1,9 @@
-"""
-tests/unit/test_training.py
-============================
-CDK assertions tests for TrainingConstruct.
-
-Run:  uv run pytest tests/unit/test_training.py -v
-"""
-
 import aws_cdk as cdk
 import pytest
 from aws_cdk import (
     assertions,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
-    aws_ecs as ecs,
     aws_s3 as s3,
     aws_ssm as ssm,
 )
@@ -65,9 +56,7 @@ def template() -> assertions.Template:
     stack = cdk.Stack(app, "TestStack", env=env)
 
     vpc = ec2.Vpc.from_lookup(stack, "Vpc", is_default=True)
-    cluster = ecs.Cluster(stack, "Cluster", vpc=vpc)
 
-    # Minimal stub resources to satisfy TrainingConstruct's constructor
     bucket = s3.Bucket(stack, "FeatureBucket")
     table = dynamodb.Table(
         stack,
@@ -76,7 +65,6 @@ def template() -> assertions.Template:
             name="entity_id", type=dynamodb.AttributeType.STRING
         ),
     )
-    artifacts_bucket = s3.Bucket(stack, "ArtifactsBucket")
     uri_param = ssm.StringParameter(
         stack,
         "MlflowUriParam",
@@ -86,11 +74,10 @@ def template() -> assertions.Template:
     TrainingConstruct(
         stack,
         "Training",
-        cluster=cluster,
+        stage="dev",
         vpc=vpc,
         feature_bucket_name=bucket.bucket_name,
         online_table_name=table.table_name,
-        artifacts_bucket_name=artifacts_bucket.bucket_name,
         mlflow_uri_param=uri_param,
     )
     return assertions.Template.from_stack(stack)
@@ -98,7 +85,6 @@ def template() -> assertions.Template:
 
 class TestTrainingTaskDefinition:
     def test_task_definition_exists(self, template: assertions.Template) -> None:
-        # stack has cluster task def + training task def = >=1
         template.resource_count_is("AWS::ECS::TaskDefinition", 1)
 
     def test_task_cpu(self, template: assertions.Template) -> None:

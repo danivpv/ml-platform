@@ -1,14 +1,3 @@
-"""
-tests/unit/test_feature_store.py
-=================================
-CDK assertions tests for the FeatureStoreConstruct.
-
-Uses aws_cdk.assertions.Template to verify the synthesised CloudFormation
-template without deploying. No AWS credentials required to run these tests.
-
-Run:  uv run pytest tests/unit/test_feature_store.py -v
-"""
-
 import aws_cdk as cdk
 import pytest
 from aws_cdk import assertions
@@ -21,8 +10,30 @@ def template() -> assertions.Template:
     """Synthesise a minimal stack containing only FeatureStoreConstruct."""
     app = cdk.App()
     stack = cdk.Stack(app, "TestStack")
-    FeatureStoreConstruct(stack, "FeatureStore")
+    FeatureStoreConstruct(stack, "FeatureStore", retain_data=False)
     return assertions.Template.from_stack(stack)
+
+
+@pytest.fixture(scope="module")
+def retained() -> assertions.Template:
+    """The same construct for a stage that retains its data (prod)."""
+    app = cdk.App()
+    stack = cdk.Stack(app, "TestStack")
+    FeatureStoreConstruct(stack, "FeatureStore", retain_data=True)
+    return assertions.Template.from_stack(stack)
+
+
+class TestRetainedData:
+    def test_bucket_and_table_survive_destroy(
+        self, retained: assertions.Template
+    ) -> None:
+        for resource in ("AWS::S3::Bucket", "AWS::DynamoDB::Table"):
+            retained.has_resource(
+                resource, {"DeletionPolicy": "Retain", "UpdateReplacePolicy": "Retain"}
+            )
+
+    def test_objects_are_not_auto_deleted(self, retained: assertions.Template) -> None:
+        retained.resource_count_is("Custom::S3AutoDeleteObjects", 0)
 
 
 class TestS3Bucket:

@@ -1,16 +1,7 @@
-"""
-tests/unit/test_experiment_tracking.py
-========================================
-CDK assertions tests for ExperimentTrackingConstruct.
-
-Run:  uv run pytest tests/unit/test_experiment_tracking.py -v
-"""
-
 import aws_cdk as cdk
 import pytest
 from aws_cdk import assertions, aws_ec2 as ec2, aws_elasticloadbalancingv2 as elbv2
 
-from ml_platform.config import settings
 from ml_platform.experiment_tracking.constants import (
     MLFLOW_FARGATE_CPU,
     MLFLOW_FARGATE_MEMORY_MB,
@@ -20,8 +11,7 @@ from ml_platform.experiment_tracking.infrastructure import (
 )
 
 
-@pytest.fixture(scope="module")
-def template() -> assertions.Template:
+def _synth(retain_data: bool) -> assertions.Template:
     app = cdk.App(
         context={
             # Provide a mock VPC context so from_lookup doesn't fail in
@@ -75,12 +65,42 @@ def template() -> assertions.Template:
     ExperimentTrackingConstruct(
         stack,
         "ExperimentTracking",
+        stage="dev",
+        retain_data=retain_data,
         vpc=vpc,
-        developer_cidr="192.0.2.1/32",  # TEST-NET — safe for unit tests
         alb_listener=listener,
         alb_sg=alb_sg,
     )
     return assertions.Template.from_stack(stack)
+
+
+@pytest.fixture(scope="module")
+def template() -> assertions.Template:
+    return _synth(retain_data=False)
+
+
+@pytest.fixture(scope="module")
+def retained() -> assertions.Template:
+    """The same construct for a stage that retains its data (prod)."""
+    return _synth(retain_data=True)
+
+
+class TestRetainedData:
+    def test_bucket_survives_destroy(self, retained: assertions.Template) -> None:
+        retained.has_resource("AWS::S3::Bucket", {"DeletionPolicy": "Retain"})
+
+    def test_rds_is_protected_backed_up_and_snapshotted(
+        self, retained: assertions.Template
+    ) -> None:
+        retained.has_resource(
+            "AWS::RDS::DBInstance",
+            {
+                "DeletionPolicy": "Snapshot",
+                "Properties": assertions.Match.object_like(
+                    {"DeletionProtection": True, "BackupRetentionPeriod": 7}
+                ),
+            },
+        )
 
 
 class TestArtifactsBucket:
@@ -191,5 +211,20 @@ class TestSsmParameter:
     def test_ssm_parameter_name(self, template: assertions.Template) -> None:
         template.has_resource_properties(
             "AWS::SSM::Parameter",
-            {"Name": settings.ssm_mlflow_tracking_uri},
+            {"Name": "/ml-platform/dev/mlflow-tracking-uri"},
+        )
+
+    def test_mlflow_uri_is_its_private_dns_name(
+        self, template: assertions.Template
+    ) -> None:
+        template.has_resource_properties(
+            "AWS::SSM::Parameter",
+            {"Value": "http://mlflow.ml-platform-dev.internal:5000"},
+        )
+        template.has_resource_properties(
+            "AWS::ServiceDiscovery::PrivateDnsNamespace",
+            {"Name": "ml-platform-dev.internal"},
+        )
+        template.has_resource_properties(
+            "AWS::ServiceDiscovery::Service", {"Name": "mlflow"}
         )

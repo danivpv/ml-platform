@@ -1,11 +1,8 @@
 """
-api/runtime/exceptions.py
-=========================
-Distributed exceptions catalog for the API service.
-Uses domain-prefixing (CAT-XXXX) to prevent ID collisions.
+Exceptions catalog for the API service. Its error ids are 1xxx.
 """
 
-from ml_platform.exceptions import PlatformException
+from ml_platform.runtime.exceptions import PlatformException
 
 
 class CatalogException(PlatformException):
@@ -34,13 +31,33 @@ class DatabaseError(CatalogException):
     message = "A database error occurred."
 
 
-class TaskLaunchError(CatalogException):
+class RunLaunchError(CatalogException):
     status_code = 500
     error_id = "1011"
-    message = "Failed to launch ECS task."
+    message = "Failed to start the run."
+
+
+class RunNotFoundError(CatalogException):
+    status_code = 404
+    error_id = "1013"
+    message = "Run {run_id} not found. ECS forgets a task about an hour after it stops."
+
+
+class ChampionNotFoundError(CatalogException):
+    status_code = 400
+    error_id = "1014"
+    message = "Model {model_name} has no @champion version in MLflow. Cannot schedule inference."
+
+
+class InvalidScheduleError(CatalogException):
+    status_code = 400
+    error_id = "1015"
+    message = (
+        "Schedule expression {expression} is not supported. Use rate(...) or cron(...)."
+    )
 
 
 class UpstreamServiceError(CatalogException):
     status_code = 502
     error_id = "1012"
-    message = "Failed to communicate with an upstream service (e.g. MLflow, AWS ECS)."
+    message = "Failed to communicate with an upstream service (e.g. MLflow, AWS)."

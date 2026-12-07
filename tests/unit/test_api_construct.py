@@ -1,13 +1,8 @@
-"""
-tests/unit/test_api_construct.py
-================================
-Verifies the Catalog API CDK construct generates the correct CloudFormation resources.
-"""
-
 import aws_cdk as cdk
 import pytest
 from aws_cdk import assertions
 
+from ml_platform.api.constants import CONTAINER_NAME as API_CONTAINER
 from ml_platform.component import MLPlatformStatefulStack, MLPlatformStatelessStack
 
 _VPC_CONTEXT_KEY = (
@@ -52,21 +47,33 @@ _MOCK_VPC_CONTEXT = {
 def stateless_stack() -> MLPlatformStatelessStack:
     app = cdk.App(context={_VPC_CONTEXT_KEY: _MOCK_VPC_CONTEXT})
     env = cdk.Environment(account="123456789012", region="us-east-1")
-    stateful = MLPlatformStatefulStack(app, "Stateful", env=env)
-    return MLPlatformStatelessStack(app, "Stateless", stateful=stateful, env=env)
+    stateful = MLPlatformStatefulStack(
+        app,
+        "Stateful",
+        stage="dev",
+        retain_data=False,
+        developer_cidr="192.0.2.1/32",
+        env=env,
+    )
+    return MLPlatformStatelessStack(
+        app,
+        "Stateless",
+        stage="dev",
+        stateful=stateful,
+        alarm_email="test@example.com",
+        env=env,
+    )
 
 
 def test_api_fargate_service_created(stateless_stack: MLPlatformStatelessStack) -> None:
     """Ensure the API Fargate service is provisioned and exposes port 8000."""
     template = assertions.Template.from_stack(stateless_stack)
 
-    # Verify a Fargate Service exists with our expected naming logic
     template.has_resource_properties(
         "AWS::ECS::Service",
         {"LaunchType": "FARGATE"},
     )
 
-    # Verify the Task Definition container exposes port 8000
     template.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {
@@ -77,7 +84,6 @@ def test_api_fargate_service_created(stateless_stack: MLPlatformStatelessStack) 
                             "PortMappings": [
                                 {"ContainerPort": 8000, "Protocol": "tcp"}
                             ],
-                            # Ensure the environment variables are injected
                             "Environment": assertions.Match.array_with(
                                 [
                                     {
@@ -92,3 +98,41 @@ def test_api_fargate_service_created(stateless_stack: MLPlatformStatelessStack) 
             )
         },
     )
+
+
+def test_api_manages_schedules_only_in_the_stage_group(
+    stateless_stack: MLPlatformStatelessStack,
+) -> None:
+    template = assertions.Template.from_stack(stateless_stack)
+    statements = [
+        statement
+        for policy in template.find_resources("AWS::IAM::Policy").values()
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+        if "scheduler:CreateSchedule" in statement["Action"]
+    ]
+
+    assert statements
+    assert all(statement["Resource"] != "*" for statement in statements)
+
+
+def test_api_overrides_the_job_containers_by_name(
+    stateless_stack: MLPlatformStatelessStack,
+) -> None:
+    template = assertions.Template.from_stack(stateless_stack)
+    containers = [
+        container
+        for task_definition in template.find_resources(
+            "AWS::ECS::TaskDefinition"
+        ).values()
+        for container in task_definition["Properties"]["ContainerDefinitions"]
+    ]
+    api_env = {
+        variable["Name"]: variable["Value"]
+        for container in containers
+        for variable in container.get("Environment", [])
+        if container["Name"] == API_CONTAINER
+    }
+    names = {container["Name"] for container in containers}
+
+    assert api_env["TRAINING_CONTAINER"] in names
+    assert api_env["INFERENCE_CONTAINER"] in names

@@ -4,7 +4,7 @@ predict.py — ML Platform batch inference entrypoint.
 Full flow:
   1. Load InferenceConfig from env vars.
   2. Set MLflow tracking URI.
-  3. Query Postgres (or local SQLite) Model Catalog for the specific model's feature_refs.
+  3. Read the model's feature_refs from FEATURE_REFS, set by the API.
   4. Load entity list from S3.
   5. Fetch features from Feast using the resolved feature_refs.
   6. Load model via mlflow.pyfunc (alias-based: models:/<name>@champion).
@@ -17,24 +17,25 @@ from __future__ import annotations
 import logging
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
 
 import boto3
 import mlflow.pyfunc
 import pandas as pd
 from feast import FeatureStore
-import ml_platform.feature_store.runtime.feature_repo as feature_repo_pkg
+
 from ml_platform.inference.batch.runtime.config import InferenceConfig
 from ml_platform.inference.batch.runtime.models import PredictionRecord
-from ml_platform.logger import configure_logging
+from ml_platform.runtime.feature_store import FeatureStoreConfig, open_feature_store
+from ml_platform.runtime.logger import configure_logging
 
 logger = logging.getLogger(__name__)
 
 
-
-def _load_score_entities(config: InferenceConfig) -> pd.DataFrame:
+def _load_score_entities(
+    config: InferenceConfig, features: FeatureStoreConfig
+) -> pd.DataFrame:
     s3_key = f"offline/entities/{config.model_name}_score_entities.parquet"
-    s3_path = f"s3://{config.feature_bucket}/{s3_key}"
+    s3_path = f"s3://{features.feature_bucket}/{s3_key}"
     logger.info("Loading score entity list", extra={"path": s3_path})
 
     raw = pd.read_parquet(s3_path)
@@ -53,7 +54,6 @@ def _load_score_entities(config: InferenceConfig) -> pd.DataFrame:
 def _retrieve_features(
     entity_df: pd.DataFrame, store: FeatureStore, config: InferenceConfig
 ) -> pd.DataFrame:
-    # feature_refs is a comma-separated string from the config
     feature_list = [f.strip() for f in config.feature_refs.split(",") if f.strip()]
     logger.info(
         "Retrieving features for inference",
@@ -77,8 +77,7 @@ def _run_inference(
     loaded_model = mlflow.pyfunc.load_model(model_uri)
     logger.info("Model loaded", extra={"model_uri": model_uri})
 
-    # The loaded sklearn pipeline natively handles dropping unused columns if it's a ColumnTransformer
-    # For safety, we just pass the raw feature DF (minus entity/timestamp columns) to the pipeline
+    # The model was trained on features only, so the keys are dropped
     drop_cols = ["entity_id", "event_timestamp"]
     X = feature_df.drop(columns=[c for c in drop_cols if c in feature_df.columns])
 
@@ -132,15 +131,14 @@ def _write_predictions(
     return s3_uri
 
 
-def predict(config: InferenceConfig) -> None:
+def predict(config: InferenceConfig, features: FeatureStoreConfig) -> None:
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     logger.info("MLflow configured", extra={"tracking_uri": config.mlflow_tracking_uri})
 
-    feature_repo_path = str(Path(feature_repo_pkg.__file__).parent)
-    store = FeatureStore(repo_path=feature_repo_path)
-    logger.info("FeatureStore initialised", extra={"repo_path": feature_repo_path})
+    store = open_feature_store(features)
+    logger.info("FeatureStore initialised", extra={"project": store.project})
 
-    entity_df = _load_score_entities(config)
+    entity_df = _load_score_entities(config, features)
     feature_df = _retrieve_features(entity_df, store, config)
 
     records = _run_inference(feature_df, config)
@@ -154,7 +152,8 @@ def main() -> None:
     logger.info("=== ML Platform — Multi-Model Inference container starting ===")
 
     try:
-        config = InferenceConfig(**{})
+        config = InferenceConfig()  # ty: ignore[missing-argument]
+        features = FeatureStoreConfig()  # ty: ignore[missing-argument]
     except Exception as exc:
         logging.getLogger(__name__).error(
             "Configuration validation failed — check ECS env vars",
@@ -165,7 +164,7 @@ def main() -> None:
     logger.info("Configuration loaded", extra={"model_name": config.model_name})
 
     try:
-        predict(config)
+        predict(config, features)
     except Exception as exc:
         logger.exception("Inference failed", extra={"error": str(exc)})
         sys.exit(1)

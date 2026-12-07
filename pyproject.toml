@@ -2,7 +2,6 @@
 name = "ml-platform"
 version = "0.1.0"
 description = "Add your description here"
-readme = "README.md"
 authors = [{ name = "danivpv", email = "danivpv@gmail.com" }]
 requires-python = ">=3.12"
 dependencies = []
@@ -20,6 +19,7 @@ inference-training = [
     "pandas>=2.3.3",
     "pydantic>=2.13.4",
     "pydantic-settings>=2.14.2",
+    "python-json-logger>=4.1.0",
     "s3fs>=2026.6.0",
     "scikit-learn>=1.9.0",
     "setuptools>=75.0.0",
@@ -27,12 +27,18 @@ inference-training = [
 ]
 mlflow = [
     "boto3>=1.38.27",
-    "mlflow[extras]>=3.14.0",
+    "mlflow>=3.14.0",
     "psycopg2-binary>=2.9.12",
     "setuptools>=75.0.0",
     "skops>=0.10.0",
 ]
-dev = ["pytest>=9.1.1", "ruff>=0.15.20", "ty>=0.0.56"]
+dev = [
+    "import-linter>=2.17",
+    "pre-commit>=4.7.0",
+    "pytest>=9.1.1",
+    "ruff>=0.15.20",
+    "ty>=0.0.56",
+]
 api = [
     "aioboto3>=13.0",
     "alembic>=1.13",
@@ -44,24 +50,82 @@ api = [
     "uvicorn[standard]>=0.30",
     "pydantic-settings>=2.14.2",
     "mlflow-skinny>=2.14.0",
+    "docker>=7.1.0",
+    "cronsim>=2.9",
+    "python-json-logger>=4.1.0",
 ]
 
 [tool.ruff]
 extend-exclude = ["**/alembic/**"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+# PLC0415: imports at the top, so an image's build-time import check sees them all.
+# INP001: every package folder has an __init__.py; import-linter skips any without.
+select = ["E", "F", "I", "PLC0415", "INP001"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone scripts, run by path
+"scripts/**" = ["INP001"]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
+
+[tool.importlinter]
+root_package = "ml_platform"
+
+# Each image holds its own unit and the shared runtime only (Dockerfile.dockerignore)
+[[tool.importlinter.contracts]]
+name = "Units never import each other"
+type = "independence"
+modules = [
+    "ml_platform.api",
+    "ml_platform.experiment_tracking",
+    "ml_platform.feature_store",
+    "ml_platform.inference",
+    "ml_platform.monitoring",
+    "ml_platform.scheduling",
+    "ml_platform.training",
+]
+
+[[tool.importlinter.contracts]]
+name = "The shared runtime imports no unit"
+type = "forbidden"
+source_modules = ["ml_platform.runtime"]
+forbidden_modules = [
+    "ml_platform.api",
+    "ml_platform.experiment_tracking",
+    "ml_platform.feature_store",
+    "ml_platform.inference",
+    "ml_platform.monitoring",
+    "ml_platform.scheduling",
+    "ml_platform.training",
+]
+
+# Container code reaches no infrastructure: a value both sides need is an
+# environment variable its construct sets (AGENTS.md, "Where a value lives")
+[[tool.importlinter.contracts]]
+name = "Container code imports no constants or infrastructure"
+type = "forbidden"
+source_modules = [
+    "ml_platform.runtime",
+    "ml_platform.api.runtime",
+    "ml_platform.experiment_tracking.runtime",
+    "ml_platform.inference.batch.runtime",
+    "ml_platform.training.runtime",
+]
+forbidden_modules = [
+    "ml_platform.component",
+    "ml_platform.constants",
+    "ml_platform.**.constants",
+    "ml_platform.**.infrastructure",
+]
 
 [tool.uv]
 default-groups = ["dev"]
 conflicts = [[{ group = "infra" }, { group = "inference-training" }]]
 
 [project.scripts]
-ml-platform = "ml_platform:main"
 ml-platform-train = "ml_platform.training.runtime.train:main"
 ml-platform-predict = "ml_platform.inference.batch.runtime.predict:main"
 

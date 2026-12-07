@@ -1,6 +1,4 @@
 """
-scripts/04_generate_synthetic_data.py
-====================================
 Generate synthetic Parquet data and upload it to the ML Platform feature bucket.
 
 Files written to s3://FEATURE_BUCKET/:
@@ -14,19 +12,19 @@ Files written to s3://FEATURE_BUCKET/:
   offline/entities/score_entities.parquet
       Columns: entity_id  (no timestamp; predict.py stamps now() at runtime)
 
-Leakage check (PRD sec 2.4):
+Leakage check:
   Feature timestamps: 7-90 days ago.
   Label timestamps:   0-6 days ago (strictly more recent than features).
   Feast get_historical_features(entity_df=label_ts_rows) finds a valid
   feature row for every entity because feature_ts is always before label_ts.
 
-Usage (PowerShell):
+Usage: `make seed` runs it locally. Against AWS (PowerShell):
   $env:FEATURE_BUCKET = "<bucket>"
-  uv run --no-default-groups --group inference-training `
+  uv run --group inference-training `
       python scripts/04_generate_synthetic_data.py
 
 Dry-run (no S3):
-  uv run --no-default-groups --group inference-training `
+  uv run --group inference-training `
       python scripts/04_generate_synthetic_data.py --dry-run
 """
 
@@ -39,6 +37,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 
+import boto3
 import numpy as np
 import pandas as pd
 
@@ -153,8 +152,6 @@ def _to_parquet_bytes(df: pd.DataFrame) -> bytes:
 
 
 def upload_to_s3(df: pd.DataFrame, bucket: str, key: str) -> None:
-    import boto3
-
     body = _to_parquet_bytes(df)
     boto3.client("s3").put_object(
         Bucket=bucket, Key=key, Body=body, ContentType="application/octet-stream"
@@ -177,13 +174,11 @@ def main() -> None:
     bucket = os.environ.get("FEATURE_BUCKET", "")
     if not bucket and not args.dry_run:
         try:
-            import boto3
-
             logger.info(
-                "FEATURE_BUCKET env var not set. Auto-discovering from CloudFormation stack MLPlatformStateful..."
+                "FEATURE_BUCKET env var not set. Auto-discovering from CloudFormation stack ml-platform-dev-stateful..."
             )
             cf = boto3.client("cloudformation")
-            res = cf.describe_stacks(StackName="MLPlatformStateful")
+            res = cf.describe_stacks(StackName="ml-platform-dev-stateful")
             for out in res["Stacks"][0].get("Outputs", []):
                 if out["OutputKey"] == "FeatureBucketName":
                     bucket = out["OutputValue"]

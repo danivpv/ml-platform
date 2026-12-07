@@ -1,6 +1,4 @@
 """
-monitoring/infrastructure.py
-==============================
 CDK construct for CloudWatch infra-health monitoring.
 
 Resources provisioned:
@@ -23,7 +21,7 @@ Design notes:
   - Dashboard widgets use 6-hour default period; adjust in the AWS console
     without a redeploy.
   - Alarm email must be confirmed by clicking the link in the SNS confirmation
-    email before alerts will be delivered. See SETUP.md.
+    email before alerts will be delivered.
   - Costs: ~$0.30/month for 4 alarms + $0 for dashboard. See PRD §4.
 """
 
@@ -40,6 +38,8 @@ from aws_cdk import (
     aws_sns_subscriptions as subs,
 )
 from constructs import Construct
+
+from ml_platform.constants import APP_NAME
 
 
 class MonitoringConstruct(Construct):
@@ -63,6 +63,7 @@ class MonitoringConstruct(Construct):
         scope: Construct,
         construct_id: str,
         *,
+        stage: str,
         mlflow_service: ecs.FargateService,
         rds_instance: rds.DatabaseInstance,
         online_table: dynamodb.Table,
@@ -71,7 +72,6 @@ class MonitoringConstruct(Construct):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # ── SNS topic ──────────────────────────────────────────────────────
         self.topic = sns.Topic(
             self,
             "AlarmTopic",
@@ -80,7 +80,6 @@ class MonitoringConstruct(Construct):
         # Email subscription — user must confirm the link AWS sends.
         self.topic.add_subscription(subs.EmailSubscription(alarm_email))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        # ── Metric helpers ─────────────────────────────────────────────────
         cluster_name = mlflow_service.cluster.cluster_name
         service_name = mlflow_service.service_name
 
@@ -124,7 +123,6 @@ class MonitoringConstruct(Construct):
             statistic="Sum",
         )
 
-        # ── Alarms ────────────────────────────────────────────────────────
         # BREACHING on MISSING avoids false "OK" when the service is at 0
         # desired count and publishing no data points.
         alarm_action = cw_actions.SnsAction(self.topic)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
@@ -132,7 +130,7 @@ class MonitoringConstruct(Construct):
         alarm_mlflow_cpu = cw.Alarm(
             self,
             "MlflowCpuAlarm",
-            alarm_name="MLPlatform-MLflow-CPU-High",
+            alarm_name=f"{APP_NAME}-{stage}-mlflow-cpu-high",
             alarm_description="MLflow Fargate service CPU > 80% for 5 minutes",
             metric=mlflow_cpu_metric,
             threshold=80,
@@ -146,7 +144,7 @@ class MonitoringConstruct(Construct):
         alarm_mlflow_mem = cw.Alarm(
             self,
             "MlflowMemAlarm",
-            alarm_name="MLPlatform-MLflow-Memory-High",
+            alarm_name=f"{APP_NAME}-{stage}-mlflow-memory-high",
             alarm_description="MLflow Fargate service memory > 80% for 5 minutes",
             metric=mlflow_mem_metric,
             threshold=80,
@@ -160,7 +158,7 @@ class MonitoringConstruct(Construct):
         alarm_rds_cpu = cw.Alarm(
             self,
             "RdsCpuAlarm",
-            alarm_name="MLPlatform-RDS-CPU-High",
+            alarm_name=f"{APP_NAME}-{stage}-rds-cpu-high",
             alarm_description="RDS Postgres CPU > 80% for 5 minutes",
             metric=rds_cpu_metric,
             threshold=80,
@@ -174,7 +172,7 @@ class MonitoringConstruct(Construct):
         alarm_dynamo_throttles = cw.Alarm(
             self,
             "DynamoThrottleAlarm",
-            alarm_name="MLPlatform-DynamoDB-Throttles",
+            alarm_name=f"{APP_NAME}-{stage}-dynamodb-throttles",
             alarm_description="DynamoDB online store write throttles or system errors",
             metric=dynamo_throttles_metric,
             threshold=0,
@@ -192,15 +190,13 @@ class MonitoringConstruct(Construct):
             alarm_dynamo_throttles,
         ]
 
-        # ── CloudWatch Dashboard ───────────────────────────────────────────
         self.dashboard = cw.Dashboard(
             self,
             "MlPlatformDashboard",
-            dashboard_name="MLPlatform-Infra-Health",
+            dashboard_name=f"{APP_NAME}-{stage}-infra-health",
         )
 
         self.dashboard.add_widgets(
-            # ── Row 1: Fargate (MLflow service) ───────────────────────────
             cw.TextWidget(
                 markdown="## Fargate — MLflow Service",
                 width=24,
@@ -223,7 +219,6 @@ class MonitoringConstruct(Construct):
         )
 
         self.dashboard.add_widgets(
-            # ── Row 2: RDS ────────────────────────────────────────────────
             cw.TextWidget(
                 markdown="## RDS — Postgres (MLflow backend store)",
                 width=24,
@@ -245,7 +240,6 @@ class MonitoringConstruct(Construct):
         )
 
         self.dashboard.add_widgets(
-            # ── Row 3: DynamoDB ───────────────────────────────────────────
             cw.TextWidget(
                 markdown="## DynamoDB — Feast Online Store",
                 width=24,
@@ -266,7 +260,6 @@ class MonitoringConstruct(Construct):
         )
 
         self.dashboard.add_widgets(
-            # ── Row 4: Alarm status summary ───────────────────────────────
             cw.TextWidget(
                 markdown="## Alarm Status",
                 width=24,

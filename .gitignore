@@ -211,6 +211,9 @@ tempCodeRunnerFile.py
 # Ruff stuff:
 .ruff_cache/
 
+# import-linter
+.import_linter_cache/
+
 # PyPI configuration file
 .pypirc
 
@@ -231,3 +234,6 @@ _*.md
 
 # Local CDK context (account lookups and VPC ids). Do not publish.
 cdk.context.json
+
+# Local MLflow store created when no tracking server is set
+mlflow.db

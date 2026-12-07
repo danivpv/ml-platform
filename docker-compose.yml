@@ -1,0 +1,224 @@
+# Local copy of the platform, built from the same Dockerfiles CDK deploys.
+# Run it through the Makefile (`make up`), which passes --env-file .env.local.
+#
+# Services start by default. Jobs run once and exit, so they sit in the `jobs`
+# profile. `make up` only creates their containers, and the API runs copies of
+# them, as ECS runs a task definition.
+
+# Values come from .env.local; this file wires them to services.
+
+# The variables TrainingConstruct and InferenceConstruct inject on AWS, plus
+# local endpoints
+x-job-environment: &job-environment
+  FEATURE_BUCKET: ${FEATURE_BUCKET}
+  ONLINE_TABLE: ${ONLINE_TABLE}
+  MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+  AWS_REGION: ${AWS_REGION}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION}
+  # Local only: keys stand in for the task role
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+  AWS_ENDPOINT_URL_S3: ${AWS_ENDPOINT_URL_S3}
+  AWS_ENDPOINT_URL_DYNAMODB: ${AWS_ENDPOINT_URL_DYNAMODB}
+  # Local only: the working tree's code, mounted at /app/src, is imported
+  # before the installed package
+  PYTHONPATH: /app/src
+
+services:
+  db:
+    # Same major and minor version as RDS (ExperimentTrackingConstruct)
+    image: postgres:16.13-alpine
+    restart: always
+    environment:
+      POSTGRES_USER: ${PGUSER}
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+      POSTGRES_DB: ${PGDATABASE}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER} -d ${PGDATABASE}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Stands in for S3. `mini` runs every SeaweedFS component in one container.
+  # It accepts only the keys below and creates the buckets on startup.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    restart: always
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      S3_BUCKET: ${ARTIFACTS_BUCKET},${FEATURE_BUCKET}
+    command: mini -dir=/data
+    ports:
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:12535:12535"
+    volumes:
+      - seaweedfs_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Stands in for DynamoDB (Feast online store). One database for any
+  # credentials and region (-sharedDb), kept in a volume.
+  dynamodb:
+    image: amazon/dynamodb-local:3.3.2
+    restart: always
+    # The image's user cannot write to a new named volume
+    user: root
+    command: -jar DynamoDBLocal.jar -sharedDb -dbPath /home/dynamodblocal/data
+    volumes:
+      - dynamodb_data:/home/dynamodblocal/data
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: src/ml_platform/experiment_tracking/runtime/Dockerfile
+    image: ml-platform/mlflow
+    restart: always
+    environment:
+      # Same variables ExperimentTrackingConstruct injects on AWS. The image
+      # sets where MLflow listens (MLFLOW_HOST, default port).
+      PGHOST: ${PGHOST}
+      PGPORT: ${PGPORT}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+      # The path mirrors ARTIFACTS_PATH in experiment_tracking/constants.py
+      MLFLOW_ARTIFACTS_DESTINATION: s3://${ARTIFACTS_BUCKET}/artifacts
+      # Local only
+      MLFLOW_S3_ENDPOINT_URL: ${AWS_ENDPOINT_URL_S3}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+    ports:
+      - "127.0.0.1:5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  # Starts through the image's own entrypoint.sh (migrate, then serve)
+  api:
+    build:
+      context: .
+      dockerfile: src/ml_platform/api/runtime/Dockerfile
+    image: ml-platform/api
+    environment:
+      # Same variables ApiConstruct injects on AWS
+      PGHOST: ${PGHOST}
+      PGPORT: ${PGPORT}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+      AWS_REGION: ${AWS_REGION}
+      TRAINING_CONTAINER: ${TRAINING_CONTAINER}
+      INFERENCE_CONTAINER: ${INFERENCE_CONTAINER}
+      # Local only: run jobs as copies of the job containers below
+      JOB_BACKEND: ${JOB_BACKEND}
+      # Local only: import the source `watch` syncs to /app/src before the
+      # installed package, and restart when it changes. The path must match the
+      # watch target below.
+      PYTHONPATH: /app/src
+      UVICORN_RELOAD: "true"
+      UVICORN_RELOAD_DIRS: /app/src/ml_platform
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Lets the API start job containers on the host's Docker engine
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      db:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: sync
+          path: ./src/ml_platform
+          target: /app/src/ml_platform
+          # Copies the whole tree when watch starts; until then the API runs
+          # the installed package
+          initial_sync: true
+          ignore:
+            - "**/__pycache__"
+        # Dependencies, startup and migrations are baked into the image
+        - action: rebuild
+          path: ./pyproject.toml
+        - action: rebuild
+          path: ./uv.lock
+        - action: rebuild
+          path: ./src/ml_platform/api/runtime/entrypoint.sh
+        - action: rebuild
+          path: ./src/ml_platform/api/runtime/alembic
+
+  training:
+    profiles: [jobs]
+    container_name: ${TRAINING_CONTAINER}
+    build:
+      context: .
+      dockerfile: src/ml_platform/training/runtime/Dockerfile
+    image: ml-platform/training
+    environment:
+      <<: *job-environment
+    volumes: &job-source
+      # Local only: runs use the working tree's code, so a job change needs no
+      # rebuild
+      - ./src/ml_platform:/app/src/ml_platform:ro
+    depends_on: &job-dependencies
+      mlflow:
+        condition: service_healthy
+      dynamodb:
+        condition: service_started
+
+  inference:
+    profiles: [jobs]
+    container_name: ${INFERENCE_CONTAINER}
+    build:
+      context: .
+      dockerfile: src/ml_platform/inference/batch/runtime/Dockerfile
+    image: ml-platform/inference
+    environment:
+      <<: *job-environment
+      # The path mirrors PREDICTIONS_PATH in inference/constants.py
+      PREDICTIONS_PREFIX: s3://${FEATURE_BUCKET}/predictions/
+    volumes: *job-source
+    depends_on: *job-dependencies
+
+  # Rebuilds the feature store: synthetic data, registration, online store.
+  # Teardown first because DynamoDB Local cannot update the tags `apply` sets.
+  seed:
+    profiles: [jobs]
+    image: ml-platform/training
+    environment:
+      <<: *job-environment
+    # The feature definitions are in no image, so the source is mounted as for
+    # the job templates
+    volumes:
+      - ./src/ml_platform:/app/src/ml_platform:ro
+      - ./scripts:/app/scripts:ro
+    working_dir: /app/src/ml_platform/feature_store/feature_repo
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        python /app/scripts/04_generate_synthetic_data.py &&
+        feast teardown &&
+        feast apply &&
+        feast materialize-incremental $$(date -u +%Y-%m-%dT%H:%M:%S)
+    depends_on: *job-dependencies
+
+volumes:
+  postgres_data:
+  seaweedfs_data:
+  dynamodb_data:

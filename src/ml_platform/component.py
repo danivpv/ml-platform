@@ -1,7 +1,6 @@
 """
-component.py
-=============
-Composes all ML platform logical units into two CDK stacks.
+Composes all ML platform logical units into two CDK stacks, grouped in a
+stage. Each stage (dev, prod) is one copy of the platform in its own account.
 
 Stack topology:
   MLPlatformStatefulStack   — stateful resources (data plane)
@@ -10,13 +9,14 @@ Stack topology:
 
   MLPlatformStatelessStack  — compute + observability (control plane)
     ├── TrainingConstruct    (Fargate task def)
-    ├── BatchInferenceConstruct   (Fargate task def + EventBridge Scheduler)
+    ├── BatchInferenceConstruct   (Fargate task def)
+    ├── SchedulingConstruct  (EventBridge Scheduler role)
     └── MonitoringConstruct  (CloudWatch dashboard + alarms + SNS)
 
-Separation rationale (PRD §2.18):
-  Stateful resources carry RemovalPolicy.RETAIN/SNAPSHOT. Separating them
-  means iterating on task definitions, dashboards, or schedules never risks
-  the data plane. The stateless stack receives CDK cross-stack references
+Separation rationale:
+  Stages that retain data (prod) keep stateful resources on destroy, and their
+  stateful stack has termination protection. Separating them means iterating
+  on task definitions, dashboards, or schedules never risks the data plane. The stateless stack receives CDK cross-stack references
   from the stateful stack at synthesis time (CloudFormation Exports/Imports).
 
 Cross-construct IAM grants:
@@ -29,6 +29,10 @@ Cross-construct IAM grants:
                                             materialize output to registry/)
     - artifacts_bucket → grant_read_write  (log models and plots)
     - online_table    → grant_read_write_data (feast materialize)
+
+  API task role:
+    - schedule_group  → grant_read/write/delete_schedules (the stage's
+                                            schedules only)
 
   Inference task role:
     - feature_bucket  → grant_read          (read offline/  prefix)
@@ -44,9 +48,10 @@ Cross-construct IAM grants:
     - allow 5432 from inference task SG  (same rationale)
 
 CfnOutputs:
-  Stateful stack:  feature bucket name, online table name, artifacts bucket
-                   name, RDS secret ARN, SSM MLflow URI parameter name
-  Stateless stack: cluster ARN, inference schedule ARN
+  Stateful stack:  feature bucket name, online table name, API endpoint URL,
+                   artifacts bucket name, RDS secret ARN, SSM MLflow URI
+                   parameter name, cluster ARN
+  Stateless stack: task definition ARNs, monitoring dashboard URL
 """
 
 from typing import Any, cast
@@ -54,6 +59,8 @@ from typing import Any, cast
 from aws_cdk import (
     CfnOutput,
     Stack,
+    Stage,
+    Tags,
     aws_ec2 as ec2,
     aws_elasticloadbalancingv2 as elbv2,
     aws_iam as iam,
@@ -61,21 +68,17 @@ from aws_cdk import (
 from constructs import Construct
 
 from ml_platform.api.infrastructure import ApiConstruct
-from ml_platform.config import settings
-from ml_platform.constants import DEVELOPER_CIDR
+from ml_platform.constants import APP_NAME
 from ml_platform.experiment_tracking.constants import MLFLOW_IMAGE_PORT, RDS_PORT
 from ml_platform.experiment_tracking.infrastructure import (
     ExperimentTrackingConstruct,
 )
 from ml_platform.feature_store.infrastructure import FeatureStoreConstruct
 from ml_platform.inference.batch.infrastructure import InferenceConstruct
-from ml_platform.monitoring.constants import ALARM_EMAIL
+from ml_platform.inference.constants import PREDICTIONS_PATH
 from ml_platform.monitoring.infrastructure import MonitoringConstruct
+from ml_platform.scheduling.infrastructure import SchedulingConstruct
 from ml_platform.training.infrastructure import TrainingConstruct
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Stack 1 — Stateful (data plane)
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 class MLPlatformStatefulStack(Stack):
@@ -86,10 +89,24 @@ class MLPlatformStatefulStack(Stack):
     cross-stack references (CloudFormation Exports).
     """
 
-    def __init__(self, scope: Construct, construct_id: str, **kwargs: Any) -> None:
+    @property
+    def availability_zones(self) -> list[str]:
+        # Named, not looked up in the account, so synth needs no credentials.
+        # CDK's documented override; the VPC takes the first two.
+        return [f"{self.region}a", f"{self.region}b"]
+
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        stage: str,
+        retain_data: bool,
+        developer_cidr: str,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # ── Networking ─────────────────────────────────────────────────────
         # Provision a custom VPC with 1 NAT Gateway for private subnets.
         # This hardens the network by moving Fargate tasks off public IPs.
         self.vpc = ec2.Vpc(
@@ -110,7 +127,6 @@ class MLPlatformStatefulStack(Stack):
                 ),
             ],
         )
-        # ── Application Load Balancer (Ingress Gateway) ────────────────────
         self.alb_sg = ec2.SecurityGroup(
             self,
             "AlbSg",
@@ -119,7 +135,7 @@ class MLPlatformStatefulStack(Stack):
             allow_all_outbound=True,
         )
         self.alb_sg.add_ingress_rule(
-            peer=ec2.Peer.ipv4(DEVELOPER_CIDR),
+            peer=ec2.Peer.ipv4(developer_cidr),
             connection=ec2.Port.tcp(80),
             description="Allow HTTP access from developer CIDR",
         )
@@ -133,48 +149,49 @@ class MLPlatformStatefulStack(Stack):
         )
         self.listener = self.alb.add_listener("ApiListener", port=80)
 
-        self.feature_store = FeatureStoreConstruct(self, "FeatureStore")
+        self.feature_store = FeatureStoreConstruct(
+            self, "FeatureStore", retain_data=retain_data
+        )
         self.experiment_tracking = ExperimentTrackingConstruct(
             self,
             "ExperimentTracking",
+            stage=stage,
+            retain_data=retain_data,
             vpc=self.vpc,
-            developer_cidr=DEVELOPER_CIDR,
             alb_listener=self.listener,
             alb_sg=self.alb_sg,
         )
-        # rds_instance.secret is always populated by CDK when
-        # generate_secret_rotation=True (default for DatabaseInstance).
+        # Set by Credentials.from_generated_secret in ExperimentTrackingConstruct
         rds_secret_ref = self.experiment_tracking.rds_instance.secret
         assert rds_secret_ref is not None, "RDS secret must be set by CDK"
 
-        # ── CfnOutputs ────────────────────────────────────────────────────
         CfnOutput(
             self,
             "FeatureBucketName",
             value=self.feature_store.bucket.bucket_name,
             description="S3 bucket for Feast offline store and registry",
-            export_name=f"{settings.app_name}-{settings.stage}-feature-bucket",
+            export_name=f"{APP_NAME}-{stage}-feature-bucket",
         )
         CfnOutput(
             self,
             "OnlineTableName",
             value=self.feature_store.online_table.table_name,
             description="DynamoDB table for Feast online store",
-            export_name=f"{settings.app_name}-{settings.stage}-online-table",
+            export_name=f"{APP_NAME}-{stage}-online-table",
         )
         CfnOutput(
             self,
             "ApiEndpointUrl",
             value=f"http://{self.alb.load_balancer_dns_name}",
             description="API Endpoint URL (Application Load Balancer)",
-            export_name=f"{settings.app_name}-{settings.stage}-api-url",
+            export_name=f"{APP_NAME}-{stage}-api-url",
         )
         CfnOutput(
             self,
             "ArtifactsBucketName",
             value=self.experiment_tracking.artifacts_bucket.bucket_name,
             description="S3 bucket for MLflow artifacts",
-            export_name=f"{settings.app_name}-{settings.stage}-artifacts-bucket",
+            export_name=f"{APP_NAME}-{stage}-artifacts-bucket",
         )
         CfnOutput(
             self,
@@ -189,24 +206,15 @@ class MLPlatformStatefulStack(Stack):
             self,
             "MlflowUriParamName",
             value=self.experiment_tracking.mlflow_uri_param.parameter_name,
-            description=(
-                "SSM parameter name for the MLflow tracking URI. "
-                "Update after deploy: "
-                "aws ssm put-parameter --name <NAME> --value http://<IP>:5000 --overwrite"
-            ),
+            description="SSM parameter holding the MLflow tracking URI (its private DNS name)",
         )
         CfnOutput(
             self,
             "ClusterArn",
             value=self.experiment_tracking.cluster.cluster_arn,
             description="ECS cluster ARN (shared by MLflow, training, and inference)",
-            export_name=f"{settings.app_name}-{settings.stage}-cluster-arn",
+            export_name=f"{APP_NAME}-{stage}-cluster-arn",
         )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Stack 2 — Stateless (control plane)
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 class MLPlatformStatelessStack(Stack):
@@ -223,12 +231,13 @@ class MLPlatformStatelessStack(Stack):
         scope: Construct,
         construct_id: str,
         *,
+        stage: str,
         stateful: MLPlatformStatefulStack,
+        alarm_email: str,
         **kwargs: Any,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # Retrieve the custom VPC from the stateful stack.
         vpc = stateful.vpc
 
         feature_bucket = stateful.feature_store.bucket
@@ -241,34 +250,39 @@ class MLPlatformStatelessStack(Stack):
         rds_secret = stateful.experiment_tracking.rds_instance.secret
         assert rds_secret is not None, "RDS secret must be set by CDK"
 
-        # ── Training ──────────────────────────────────────────────────────
         self.training = TrainingConstruct(
             self,
             "Training",
-            cluster=cluster,
+            stage=stage,
             vpc=vpc,
             feature_bucket_name=feature_bucket.bucket_name,
             online_table_name=online_table.table_name,
-            artifacts_bucket_name=artifacts_bucket.bucket_name,
             mlflow_uri_param=mlflow_uri_param,
         )
 
-        # ── Inference ─────────────────────────────────────────────────────
         self.inference = InferenceConstruct(
             self,
             "Inference",
-            cluster=cluster,
+            stage=stage,
             vpc=vpc,
             feature_bucket_name=feature_bucket.bucket_name,
             online_table_name=online_table.table_name,
-            artifacts_bucket_name=artifacts_bucket.bucket_name,
             mlflow_uri_param=mlflow_uri_param,
         )
 
-        # ── API (Catalog) ─────────────────────────────────────────────────
+        self.scheduling = SchedulingConstruct(
+            self,
+            "Scheduling",
+            stage=stage,
+            cluster=cluster,
+            training_task=self.training.task_definition,
+            inference_task=self.inference.task_definition,
+        )
+
         self.api = ApiConstruct(
             self,
             "Api",
+            stage=stage,
             cluster=cluster,
             vpc=vpc,
             rds_secret=rds_secret,
@@ -278,27 +292,30 @@ class MLPlatformStatelessStack(Stack):
                 iam.Role, self.training.task_definition.execution_role
             ).role_arn,
             training_sg_id=self.training.task_sg.security_group_id,
+            training_container=self.training.container.container_name,
             inference_task_arn=self.inference.task_definition.task_definition_arn,
             inference_task_role_arn=self.inference.task_definition.task_role.role_arn,
             inference_exec_role_arn=cast(
                 iam.Role, self.inference.task_definition.execution_role
             ).role_arn,
             inference_sg_id=self.inference.task_sg.security_group_id,
-            inference_scheduler_role_arn=self.inference.scheduler_role.role_arn,
+            inference_container=self.inference.container.container_name,
+            scheduler_role_arn=self.scheduling.scheduler_role.role_arn,
+            schedule_group_name=self.scheduling.schedule_group.schedule_group_name,
             mlflow_uri_param=mlflow_uri_param,
             alb_listener=stateful.listener,
             alb_sg=stateful.alb_sg,
         )
 
-        # ── Cross-construct IAM grants ────────────────────────────────────
-        # Training: full read/write on feature bucket and artifacts bucket,
-        # plus DynamoDB read/write for feast materialize.
+        api_role = self.api.task_definition.task_role
+        self.scheduling.schedule_group.grant_read_schedules(api_role)
+        self.scheduling.schedule_group.grant_write_schedules(api_role)
+        self.scheduling.schedule_group.grant_delete_schedules(api_role)
+
         feature_bucket.grant_read_write(self.training.task_definition.task_role)
         artifacts_bucket.grant_read_write(self.training.task_definition.task_role)
         online_table.grant_read_write_data(self.training.task_definition.task_role)
 
-        # Inference: read features, write predictions prefix only, read
-        # artifacts (model loading), read online table.
         feature_bucket.grant_read(self.inference.task_definition.task_role)
         artifacts_bucket.grant_read(self.inference.task_definition.task_role)
         online_table.grant_read_data(self.inference.task_definition.task_role)
@@ -313,7 +330,7 @@ class MLPlatformStatelessStack(Stack):
                 sid="InferencePredictionsWrite",
                 actions=["s3:PutObject"],
                 resources=[
-                    feature_bucket.arn_for_objects("predictions/*"),
+                    feature_bucket.arn_for_objects(f"{PREDICTIONS_PATH}/*"),
                 ],
             )
         )
@@ -389,47 +406,77 @@ class MLPlatformStatelessStack(Stack):
             description="Postgres from catalog API task",
         )
 
-        # ── Monitoring ────────────────────────────────────────────────────
         self.monitoring = MonitoringConstruct(
             self,
             "Monitoring",
+            stage=stage,
             mlflow_service=stateful.experiment_tracking.mlflow_service,
             rds_instance=stateful.experiment_tracking.rds_instance,
             online_table=online_table,
-            alarm_email=ALARM_EMAIL,
+            alarm_email=alarm_email,
         )
 
-        # ── CfnOutputs ────────────────────────────────────────────────────
         CfnOutput(
             self,
             "TrainingTaskDefinitionArn",
             value=self.training.task_definition.task_definition_arn,
-            description=(
-                "Training task definition ARN. Run with: "
-                "aws ecs run-task --cluster <ClusterArn> "
-                "--task-definition <ARN> --launch-type FARGATE "
-                "--network-configuration 'awsvpcConfiguration={subnets=[<subnet>],"
-                "securityGroups=[<sg>],assignPublicIp=ENABLED}'"
-            ),
+            description="Training task definition ARN, run by the API",
         )
         CfnOutput(
             self,
             "InferenceTaskDefinitionArn",
             value=self.inference.task_definition.task_definition_arn,
-            description="Inference task definition ARN (also used by EventBridge Scheduler)",
-        )
-        CfnOutput(
-            self,
-            "InferenceScheduleArn",
-            value=self.inference.schedule.attr_arn,
-            description="EventBridge Scheduler ARN for nightly inference runs",
+            description="Inference task definition ARN",
         )
         CfnOutput(
             self,
             "MonitoringDashboardUrl",
             value=(
                 f"https://{self.region}.console.aws.amazon.com/cloudwatch/home"
-                f"#dashboards:name=MLPlatform-Infra-Health"
+                f"#dashboards:name={APP_NAME}-{stage}-infra-health"
             ),
             description="CloudWatch dashboard URL for ML Platform infra health",
         )
+
+
+class MLPlatformStage(Stage):
+    """
+    Both stacks for one stage. The construct id is the stage name, so stacks
+    are addressed as "dev/MLPlatformStateful" and deploy as "ml-platform-dev-stateful".
+    """
+
+    def __init__(
+        self,
+        scope: Construct,
+        stage: str,
+        *,
+        retain_data: bool,
+        developer_cidr: str,
+        alarm_email: str,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(scope, stage, **kwargs)
+
+        stateful = MLPlatformStatefulStack(
+            self,
+            "MLPlatformStateful",
+            stack_name=f"{APP_NAME}-{stage}-stateful",
+            stage=stage,
+            retain_data=retain_data,
+            developer_cidr=developer_cidr,
+            description="ML Platform — stateful data plane (S3, DynamoDB, RDS)",
+            termination_protection=retain_data,
+        )
+        stateless = MLPlatformStatelessStack(
+            self,
+            "MLPlatformStateless",
+            stack_name=f"{APP_NAME}-{stage}-stateless",
+            stage=stage,
+            stateful=stateful,
+            alarm_email=alarm_email,
+            description="ML Platform — compute and observability (Fargate, EventBridge, CloudWatch)",
+        )
+        stateless.add_dependency(stateful)
+
+        Tags.of(self).add("Project", APP_NAME)
+        Tags.of(self).add("Environment", stage)

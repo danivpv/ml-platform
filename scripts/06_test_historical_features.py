@@ -1,29 +1,22 @@
-"""
-scripts/06_test_historical_features.py
-======================================
-Verifies Feast point-in-time join functionality against historical S3 feature data.
-"""
-
 import os
 from datetime import timezone
 from pathlib import Path
 
+import boto3
 import pandas as pd
 from feast import FeatureStore
 
-import ml_platform.feature_store.runtime.feature_repo as repo_pkg
+import ml_platform.feature_store.feature_repo as repo_pkg
 
 
 def main():
     if "FEATURE_BUCKET" not in os.environ or "ONLINE_TABLE" not in os.environ:
         try:
-            import boto3
-
             print(
-                "Auto-discovering FEATURE_BUCKET and ONLINE_TABLE from CloudFormation stack MLPlatformStateful..."
+                "Auto-discovering FEATURE_BUCKET and ONLINE_TABLE from CloudFormation stack ml-platform-dev-stateful..."
             )
             cf = boto3.client("cloudformation")
-            res = cf.describe_stacks(StackName="MLPlatformStateful")
+            res = cf.describe_stacks(StackName="ml-platform-dev-stateful")
             for out in res["Stacks"][0].get("Outputs", []):
                 if (
                     out["OutputKey"] == "FeatureBucketName"

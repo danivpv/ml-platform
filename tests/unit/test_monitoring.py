@@ -1,11 +1,3 @@
-"""
-tests/unit/test_monitoring.py
-================================
-CDK assertions tests for MonitoringConstruct.
-
-Run:  uv run pytest tests/unit/test_monitoring.py -v
-"""
-
 import aws_cdk as cdk
 import pytest
 from aws_cdk import (
@@ -66,7 +58,6 @@ def template() -> assertions.Template:
 
     cluster = ecs.Cluster(stack, "Cluster", vpc=vpc)
 
-    # Minimal FargateTaskDefinition + FargateService to satisfy MonitoringConstruct
     task_def = ecs.FargateTaskDefinition(
         stack, "TaskDef", cpu=256, memory_limit_mib=512
     )
@@ -109,6 +100,7 @@ def template() -> assertions.Template:
     MonitoringConstruct(
         stack,
         "Monitoring",
+        stage="dev",
         mlflow_service=mlflow_service,
         rds_instance=rds_instance,
         online_table=online_table,
@@ -140,7 +132,7 @@ class TestCloudWatchAlarms:
         template.has_resource_properties(
             "AWS::CloudWatch::Alarm",
             {
-                "AlarmName": "MLPlatform-MLflow-CPU-High",
+                "AlarmName": "ml-platform-dev-mlflow-cpu-high",
                 "Threshold": 80,
                 "EvaluationPeriods": 5,
             },
@@ -150,7 +142,7 @@ class TestCloudWatchAlarms:
         template.has_resource_properties(
             "AWS::CloudWatch::Alarm",
             {
-                "AlarmName": "MLPlatform-MLflow-Memory-High",
+                "AlarmName": "ml-platform-dev-mlflow-memory-high",
                 "Threshold": 80,
                 "EvaluationPeriods": 5,
             },
@@ -160,7 +152,7 @@ class TestCloudWatchAlarms:
         template.has_resource_properties(
             "AWS::CloudWatch::Alarm",
             {
-                "AlarmName": "MLPlatform-RDS-CPU-High",
+                "AlarmName": "ml-platform-dev-rds-cpu-high",
                 "Threshold": 80,
                 "EvaluationPeriods": 5,
             },
@@ -170,7 +162,7 @@ class TestCloudWatchAlarms:
         template.has_resource_properties(
             "AWS::CloudWatch::Alarm",
             {
-                "AlarmName": "MLPlatform-DynamoDB-Throttles",
+                "AlarmName": "ml-platform-dev-dynamodb-throttles",
                 "Threshold": 0,
                 "EvaluationPeriods": 1,
             },
@@ -193,5 +185,5 @@ class TestCloudWatchDashboard:
     def test_dashboard_name(self, template: assertions.Template) -> None:
         template.has_resource_properties(
             "AWS::CloudWatch::Dashboard",
-            {"DashboardName": "MLPlatform-Infra-Health"},
+            {"DashboardName": "ml-platform-dev-infra-health"},
         )

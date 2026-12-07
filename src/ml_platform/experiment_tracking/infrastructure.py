@@ -1,33 +1,32 @@
 """
-experiment_tracking/infrastructure.py
-======================================
 CDK construct for the MLflow experiment-tracking subsystem.
 
 Resources provisioned:
   - S3 bucket           — MLflow artifact store (models, plots, datasets)
   - Security groups     — RDS SG (5432 from MLflow SG only),
-                          MLflow SG (5000 from developer CIDR)
+                          MLflow SG (5000 from the ALB; component.py adds
+                          the API and the jobs)
   - RDS Postgres        — db.t4g.micro, single-AZ, auto-generated Secrets
-                          Manager secret, default VPC public subnet,
+                          Manager secret, private subnet,
                           publicly_accessible=False (SG-gated)
-  - ECS Cluster         — shared by MLflow service and batch tasks
-  - SSM StringParameter — MLflow tracking URI placeholder; updated manually
-                          post-deploy once the task's public IP is known
-                          (see PRD §2.21)
-  - Fargate Service     — MLflow server (0.25 vCPU / 0.5 GB), public subnet,
-                          assign_public_ip=True, no ALB (see PRD §2.9)
+  - ECS Cluster         — shared by MLflow service and batch tasks, with a
+                          private DNS namespace (Cloud Map) for the VPC
+  - SSM StringParameter — MLflow tracking URI, read by the jobs and the API
+  - Fargate Service     — MLflow server in a private subnet, behind the ALB
+                          and registered as `mlflow` in the namespace
 
 Security concerns (PRD §6):
-  - developer_cidr defaults to 0.0.0.0/0 in constants.py — replace before
-    deploy (CDK emits an Annotations warning if unchanged).
-  - RDS sits in a public subnet but publicly_accessible=False; the SG is the
-    only enforcement layer (v2: private subnet + NAT/VPC endpoints).
+  - The ALB admits only DEVELOPER_CIDR (component.py); config.py refuses
+    0.0.0.0/0.
+  - RDS sits in a private subnet, publicly_accessible=False, and its SG
+    admits only the MLflow, API, training and inference SGs.
 """
 
+from pathlib import Path
 from typing import Any
 
 from aws_cdk import (
-    Annotations,
+    Duration,
     RemovalPolicy,
     aws_ec2 as ec2,
     aws_ecs as ecs,
@@ -35,17 +34,20 @@ from aws_cdk import (
     aws_logs,
     aws_rds as rds,
     aws_s3 as s3,
+    aws_servicediscovery as servicediscovery,
     aws_ssm as ssm,
 )
-from aws_cdk.aws_ecr_assets import DockerImageAsset
+from aws_cdk.aws_ecr_assets import DockerImageAsset, Platform
 from constructs import Construct
 
-from ml_platform.config import settings
-from ml_platform.constants import ROOT_DIR
+from ml_platform.constants import APP_NAME, ROOT_DIR
 from ml_platform.experiment_tracking.constants import (
+    ARTIFACTS_PATH,
+    CONTAINER_NAME,
     MLFLOW_FARGATE_CPU,
     MLFLOW_FARGATE_MEMORY_MB,
     MLFLOW_IMAGE_PORT,
+    RDS_BACKUP_RETENTION_DAYS,
     RDS_DB_NAME,
     RDS_PORT,
 )
@@ -57,8 +59,7 @@ class ExperimentTrackingConstruct(Construct):
 
     Constructor parameters:
       vpc            — the VPC in which to place the RDS instance and
-                       Fargate service (default VPC passed from component.py)
-      developer_cidr — CIDR allowed to reach the MLflow UI on port 5000
+                       Fargate service (the stage's VPC, from component.py)
 
     Exposed properties (consumed by component.py):
       artifacts_bucket — S3 bucket for MLflow artifacts
@@ -75,24 +76,15 @@ class ExperimentTrackingConstruct(Construct):
         scope: Construct,
         construct_id: str,
         *,
+        stage: str,
+        retain_data: bool,
         vpc: ec2.IVpc,
-        developer_cidr: str,
         alb_listener: elbv2.ApplicationListener,
         alb_sg: ec2.SecurityGroup,
         **kwargs: Any,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # ── Warn if CIDR is still the insecure default ─────────────────────
-        if developer_cidr == "0.0.0.0/0":
-            Annotations.of(self).add_warning(
-                "SECURITY: developer_cidr is '0.0.0.0/0'. "
-                "The MLflow UI (port 5000) will be open to the internet. "
-                "Set DEVELOPER_CIDR in constants.py to your IP/32 before deploying. "
-                "See PRD §6.2."
-            )
-
-        # ── S3: MLflow artifact store ──────────────────────────────────────
         self.artifacts_bucket = s3.Bucket(
             self,
             "ArtifactsBucket",
@@ -100,11 +92,12 @@ class ExperimentTrackingConstruct(Construct):
             encryption=s3.BucketEncryption.S3_MANAGED,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
-            removal_policy=RemovalPolicy.DESTROY,
-            auto_delete_objects=True,
+            removal_policy=(
+                RemovalPolicy.RETAIN if retain_data else RemovalPolicy.DESTROY
+            ),
+            auto_delete_objects=not retain_data,
         )
 
-        # ── Security groups ────────────────────────────────────────────────
         # RDS SG — inbound 5432 restricted to MLflow Fargate task SG only.
         # allow_all_outbound=False: RDS has no reason to initiate outbound.
         self.rds_sg = ec2.SecurityGroup(
@@ -115,8 +108,8 @@ class ExperimentTrackingConstruct(Construct):
             allow_all_outbound=False,
         )
 
-        # MLflow SG — inbound traffic from ALB (configured in ApiConstruct)
-        # outbound unrestricted (needs to reach RDS on 5432 and S3 on 443).
+        # Inbound from the ALB below; component.py adds the API and the jobs.
+        # Outbound unrestricted (needs to reach RDS on 5432 and S3 on 443).
         self.mlflow_sg = ec2.SecurityGroup(
             self,
             "MlflowSg",
@@ -126,23 +119,18 @@ class ExperimentTrackingConstruct(Construct):
         )
         self.mlflow_sg.add_ingress_rule(
             peer=alb_sg,
-            connection=ec2.Port.tcp(5000),
+            connection=ec2.Port.tcp(MLFLOW_IMAGE_PORT),
             description="Allow MLflow access from ALB",
         )
 
-        # Wire: RDS allows 5432 from the MLflow SG
         self.rds_sg.add_ingress_rule(
             peer=self.mlflow_sg,
             connection=ec2.Port.tcp(RDS_PORT),
             description="Postgres from MLflow Fargate task",
         )
 
-        # ── RDS Postgres ───────────────────────────────────────────────────
         # db.t4g.micro — cheapest ARM-based instance, sufficient for MLflow's
-        # lightweight metadata writes. Single-AZ, no Multi-AZ (solo sandbox).
-        # publicly_accessible=False — the public subnet has a public route but
-        # the SG enforces that only the MLflow SG can reach port 5432.
-        # removal_policy=SNAPSHOT — takes a final snapshot on `cdk destroy`.
+        # lightweight metadata writes. Single-AZ.
         self.rds_instance = rds.DatabaseInstance(
             self,
             "MlflowDb",
@@ -154,7 +142,7 @@ class ExperimentTrackingConstruct(Construct):
             ),
             credentials=rds.Credentials.from_generated_secret(
                 "mlflow",
-                secret_name=f"{settings.app_name}/{settings.stage}/rds-mlflow",
+                secret_name=f"{APP_NAME}/{stage}/rds-mlflow",
             ),
             database_name=RDS_DB_NAME,
             vpc=vpc,
@@ -167,12 +155,16 @@ class ExperimentTrackingConstruct(Construct):
             allocated_storage=20,
             max_allocated_storage=100,
             storage_encrypted=True,
-            deletion_protection=False,
-            removal_policy=RemovalPolicy.DESTROY,
-            backup_retention=None,  # no automated backups in sandbox
+            # With retain_data: backups, and a final snapshot on `cdk destroy`
+            deletion_protection=retain_data,
+            removal_policy=(
+                RemovalPolicy.SNAPSHOT if retain_data else RemovalPolicy.DESTROY
+            ),
+            backup_retention=(
+                Duration.days(RDS_BACKUP_RETENTION_DAYS) if retain_data else None
+            ),
         )
 
-        # ── ECS Cluster ────────────────────────────────────────────────────
         # Shared by the MLflow service and by batch training/inference tasks
         # (which are run via ECS RunTask, not as services).
         self.cluster = ecs.Cluster(
@@ -180,39 +172,45 @@ class ExperimentTrackingConstruct(Construct):
             "Cluster",
             vpc=vpc,
             container_insights_v2=ecs.ContainerInsights.ENABLED,
-        )
-
-        # ── SSM: MLflow tracking URI (updated post-deploy) ─────────────────
-        # The public IP of the MLflow task is unknown at synth time.
-        # Training/inference task definitions reference this parameter so the
-        # URI can be updated without a redeploy of the stateless stack.
-        # After deploy:
-        #   aws ssm put-parameter \
-        #     --name /ml-platform/sandbox/mlflow-tracking-uri \
-        #     --value "http://<TASK_PUBLIC_IP>:5000" \
-        #     --overwrite --profile <sandbox-profile>
-        self.mlflow_uri_param = ssm.StringParameter(
-            self,
-            "MlflowUriParam",
-            parameter_name=settings.ssm_mlflow_tracking_uri,
-            string_value="http://REPLACE_AFTER_DEPLOY:5000",
-            description=(
-                "MLflow tracking server URI. "
-                "Update after deploy with the Fargate task public IP."
+            # A private zone, resolvable only inside the VPC, so it needs no
+            # domain. The jobs and the API reach MLflow by name, not through
+            # the ALB, which admits only the developer CIDR.
+            default_cloud_map_namespace=ecs.CloudMapNamespaceOptions(
+                name=f"{APP_NAME}-{stage}.internal",
+                type=servicediscovery.NamespaceType.DNS_PRIVATE,
+                vpc=vpc,
             ),
         )
 
-        # ── MLflow Fargate service ─────────────────────────────────────────
+        namespace = self.cluster.default_cloud_map_namespace
+        assert namespace is not None
+
+        # Jobs and the API read this at start
+        self.mlflow_uri_param = ssm.StringParameter(
+            self,
+            "MlflowUriParam",
+            parameter_name=f"/{APP_NAME}/{stage}/mlflow-tracking-uri",
+            string_value=f"http://{CONTAINER_NAME}.{namespace.namespace_name}:{MLFLOW_IMAGE_PORT}",
+            description="MLflow tracking server URI (its private DNS name)",
+        )
+
         # Image is built from experiment_tracking/runtime/Dockerfile.
         # The CMD in that Dockerfile constructs the Postgres URI from injected
-        # env vars (DB_USERNAME, DB_PASSWORD, DB_HOST, DB_PORT, DB_NAME) using
+        # env vars (PGUSER, PGPASSWORD, PGHOST, PGPORT, PGDATABASE) using
         # ecs.Secret.from_secrets_manager — plaintext password never appears in
         # the task definition JSON stored in CloudFormation.
+        dockerfile = "src/ml_platform/experiment_tracking/runtime/Dockerfile"
         mlflow_image = DockerImageAsset(
             self,
             "MlflowImage",
             directory=ROOT_DIR,
-            file="src/ml_platform/experiment_tracking/runtime/Dockerfile",
+            file=dockerfile,
+            # Fargate runs x86 here; a build on an ARM machine would not start
+            platform=Platform.LINUX_AMD64,
+            # CDK reads only the root .dockerignore, so the image's own list is passed
+            exclude=Path(ROOT_DIR, f"{dockerfile}.dockerignore")
+            .read_text()
+            .splitlines(),
         )
 
         task_def = ecs.FargateTaskDefinition(
@@ -237,45 +235,36 @@ class ExperimentTrackingConstruct(Construct):
         log_group = aws_logs.LogGroup(
             self,
             "MlflowLogGroup",
-            log_group_name=f"/ml-platform/{settings.stage}/mlflow",
+            log_group_name=f"/{APP_NAME}/{stage}/mlflow",
             removal_policy=RemovalPolicy.DESTROY,
             retention=aws_logs.RetentionDays.ONE_MONTH,
         )
 
         task_def.add_container(
-            "MlflowContainer",
+            CONTAINER_NAME,
             image=ecs.ContainerImage.from_docker_image_asset(mlflow_image),
             port_mappings=[ecs.PortMapping(container_port=MLFLOW_IMAGE_PORT)],
+            # The image sets where MLflow listens (MLFLOW_HOST, default port)
             environment={
-                "MLFLOW_HOST": "0.0.0.0",
-                "MLFLOW_PORT": str(MLFLOW_IMAGE_PORT),
-                # S3 URI is safe to embed statically — bucket name is a CDK token
-                "MLFLOW_ARTIFACT_ROOT": (
-                    f"s3://{self.artifacts_bucket.bucket_name}/artifacts"
+                # Generated by AWS at deploy, plus a constant path
+                "MLFLOW_ARTIFACTS_DESTINATION": (
+                    f"s3://{self.artifacts_bucket.bucket_name}/{ARTIFACTS_PATH}"
                 ),
             },
             # Secrets are injected by ECS agent at task start; they never
             # appear in CloudFormation templates or CloudWatch logs.
             secrets={
-                "DB_USERNAME": ecs.Secret.from_secrets_manager(rds_secret, "username"),
-                "DB_PASSWORD": ecs.Secret.from_secrets_manager(rds_secret, "password"),
-                "DB_HOST": ecs.Secret.from_secrets_manager(rds_secret, "host"),
-                "DB_PORT": ecs.Secret.from_secrets_manager(rds_secret, "port"),
-                "DB_NAME": ecs.Secret.from_secrets_manager(rds_secret, "dbname"),
+                "PGUSER": ecs.Secret.from_secrets_manager(rds_secret, "username"),
+                "PGPASSWORD": ecs.Secret.from_secrets_manager(rds_secret, "password"),
+                "PGHOST": ecs.Secret.from_secrets_manager(rds_secret, "host"),
+                "PGPORT": ecs.Secret.from_secrets_manager(rds_secret, "port"),
+                "PGDATABASE": ecs.Secret.from_secrets_manager(rds_secret, "dbname"),
             },
             logging=ecs.LogDrivers.aws_logs(
                 stream_prefix="mlflow",
                 log_group=log_group,
             ),
         )
-
-        # ECS agent needs the execution role to resolve ecs.Secret references
-        # at task start. execution_role is always set for Fargate task defs.
-        exec_role = task_def.execution_role
-        assert exec_role is not None, (
-            "FargateTaskDefinition must have an execution role"
-        )
-        rds_secret.grant_read(exec_role)
 
         self.mlflow_service = ecs.FargateService(
             self,
@@ -286,23 +275,22 @@ class ExperimentTrackingConstruct(Construct):
             circuit_breaker=ecs.DeploymentCircuitBreaker(enable=True, rollback=True),
             min_healthy_percent=100,
             max_healthy_percent=200,
-            # Private subnet + NAT Gateway. No public IP.
             assign_public_ip=False,
             security_groups=[self.mlflow_sg],
             vpc_subnets=ec2.SubnetSelection(
                 subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
             ),
+            # Registers each task's private IP in the cluster's namespace
+            cloud_map_options=ecs.CloudMapOptions(name=CONTAINER_NAME),
         )
 
-        # ── ALB Integration ────────────────────────────────────────────────
-        # Default action: route to MLflow UI
         alb_listener.add_targets(
             "MlflowTarget",
-            port=5000,
+            port=MLFLOW_IMAGE_PORT,
             protocol=elbv2.ApplicationProtocol.HTTP,
             targets=[
                 self.mlflow_service.load_balancer_target(
-                    container_name="MlflowContainer", container_port=5000
+                    container_name=CONTAINER_NAME, container_port=MLFLOW_IMAGE_PORT
                 )
             ],
             health_check=elbv2.HealthCheck(

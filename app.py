@@ -2,58 +2,38 @@
 """
 app.py — CDK app entry point.
 
-Instantiates two stacks:
-  MLPlatformStateful   — stateful data plane (S3, DynamoDB, RDS, ECS Cluster)
-  MLPlatformStateless  — compute + observability (Fargate tasks, EventBridge,
-                          CloudWatch dashboard + alarms)
+One stage per AWS account, each with two stacks, deployed as:
+  ml-platform-<stage>-stateful   data (S3, DynamoDB, RDS, VPC, ALB) and MLflow
+  ml-platform-<stage>-stateless  compute and observability (Fargate tasks,
+                                 EventBridge Scheduler, CloudWatch)
 
-Deploy:
-  uv run cdk synth
-  uv run cdk deploy --all --profile <sandbox-profile>
-
-To deploy stacks individually (stateful first, stateless depends on it):
-  uv run cdk deploy MLPlatformStateful --profile <sandbox-profile>
-  uv run cdk deploy MLPlatformStateless --profile <sandbox-profile>
-
-See SETUP.md for the required pre-deploy checklist.
+Deploy dev with `make deploy-dev`. retain_data is a deploy parameter: prod
+keeps its data on destroy, dev does not. The developer's IP and the alarm
+email come from the environment (config.py), like the account ids.
 """
 
 import aws_cdk as cdk
 
-from ml_platform.component import MLPlatformStatefulStack, MLPlatformStatelessStack
-from ml_platform.config import settings
+from config import config
+from ml_platform.component import MLPlatformStage
 
 app = cdk.App()
 
-env = cdk.Environment(
-    account=settings.account,
-    region=settings.region,
-)
-
-stateful = MLPlatformStatefulStack(
+MLPlatformStage(
     app,
-    "MLPlatformStateful",
-    env=env,
-    description="ML Platform — stateful data plane (S3, DynamoDB, RDS)",
-    # Termination protection: set to True before any production use.
-    # Leaving False for sandbox iteration convenience.
-    termination_protection=False,
+    "dev",
+    retain_data=False,
+    developer_cidr=config.developer_cidr,
+    alarm_email=config.alarm_email,
+    env=cdk.Environment(account=config.dev_account_id, region=config.region),
 )
-
-stateless = MLPlatformStatelessStack(
+MLPlatformStage(
     app,
-    "MLPlatformStateless",
-    stateful=stateful,
-    env=env,
-    description="ML Platform — compute and observability (Fargate, EventBridge, CloudWatch)",
-    termination_protection=False,
+    "prod",
+    retain_data=True,
+    developer_cidr=config.developer_cidr,
+    alarm_email=config.alarm_email,
+    env=cdk.Environment(account=config.prod_account_id, region=config.region),
 )
-
-# Explicit dependency: CloudFormation deploys stateful before stateless.
-stateless.add_dependency(stateful)
-
-# Apply global cost-tracking tags recursively to all resources in the application.
-cdk.Tags.of(app).add("Project", settings.app_name)
-cdk.Tags.of(app).add("Environment", settings.stage)
 
 app.synth()

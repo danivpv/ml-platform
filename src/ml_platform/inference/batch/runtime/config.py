@@ -1,17 +1,12 @@
-"""
-inference/batch/runtime/config.py
-==================================
-Configuration for the batch inference container, sourced from ECS-injected env vars.
-"""
-
-from ml_platform.training.runtime.config import TrainingConfig
+from ml_platform.runtime.config import JobConfig
 
 
-class InferenceConfig(TrainingConfig):
+class InferenceConfig(JobConfig):
     """
-    Extends TrainingConfig.
-    Additional env var (set by InferenceConstruct):
-      PREDICTIONS_PREFIX — S3 URI prefix for batch prediction output
+    Env var contract, beyond JobConfig and FeatureStoreConfig:
+      PREDICTIONS_PREFIX: S3 URI prefix for batch prediction output (set by
+                          InferenceConstruct)
+      FEATURE_REFS:       the model's Feast feature references (set by the API)
     """
 
     predictions_prefix: str

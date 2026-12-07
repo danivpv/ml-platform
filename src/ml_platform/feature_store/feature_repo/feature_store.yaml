@@ -1,0 +1,26 @@
+# feature_store.yaml — Feast project configuration
+#
+# Read by `feast apply` and `feast materialize-incremental` (make seed, the
+# deployment guide). Feast resolves FEATURE_BUCKET, ONLINE_TABLE and AWS_REGION
+# from the environment. The jobs build the same configuration in
+# ml_platform/runtime/feature_store.py; test_schemas.py keeps the two in step.
+#
+# offline_store.type = "file": The Feast file provider reads Parquet directly
+# from s3:// paths using S3FileSource. This is NOT local filesystem storage
+# despite the "file" label.
+#
+# entity_key_serialization_version = 3: required for DynamoDB online store
+# compatibility with Feast >= 0.40 (version 3 uses a compact binary format).
+project: ml_platform
+provider: aws
+registry:
+  path: s3://${FEATURE_BUCKET}/registry/registry.db
+  cache_ttl_seconds: 60
+online_store:
+  type: dynamodb
+  region: ${AWS_REGION}
+  table_name_template: ${ONLINE_TABLE}
+offline_store:
+  type: file
+entity_key_serialization_version: 3
+

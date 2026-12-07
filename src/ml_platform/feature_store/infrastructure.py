@@ -1,6 +1,4 @@
 """
-feature_store/infrastructure.py
-================================
 CDK construct for the Feast feature store.
 
 Resources provisioned:
@@ -10,15 +8,13 @@ Resources provisioned:
   - DynamoDB table (on-demand billing, PAY_PER_REQUEST)
       → Feast online store
       Hash key: entity_id (String) — Feast manages its own key serialisation;
-      no sort key is added (see PRD §2.20).
+      no sort key is added.
 
 Design notes:
-  - Both buckets have RemovalPolicy.RETAIN so data survives a `cdk destroy`.
-  - DynamoDB table also uses RETAIN; change to DESTROY only in scratch
-    environments where data loss is acceptable.
+  - With retain_data, the bucket and table survive a `cdk destroy`;
+    without it, destroy deletes them and their data.
   - Encryption uses AWS managed keys (SSE-S3 / AWS_MANAGED) to avoid the
-    extra cost of a customer-managed KMS key in a solo sandbox (see PRD §6 for
-    the v2 hardening path to CMK).
+    extra cost of a customer-managed KMS key (Epic 6 in road-to-prod.md).
 """
 
 from typing import Any
@@ -40,10 +36,12 @@ class FeatureStoreConstruct(Construct):
       online_table — DynamoDB table (Feast online store)
     """
 
-    def __init__(self, scope: Construct, construct_id: str, **kwargs: Any) -> None:
+    def __init__(
+        self, scope: Construct, construct_id: str, *, retain_data: bool, **kwargs: Any
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
+        removal_policy = RemovalPolicy.RETAIN if retain_data else RemovalPolicy.DESTROY
 
-        # ── S3: offline store + Feast registry ────────────────────────────
         # Single bucket, two prefixes:
         #   offline/  — parquet feature data read by training/inference
         #   registry/ — registry.db written by `feast apply`
@@ -57,13 +55,11 @@ class FeatureStoreConstruct(Construct):
             encryption=s3.BucketEncryption.S3_MANAGED,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
-            removal_policy=RemovalPolicy.DESTROY,
-            auto_delete_objects=True,
+            removal_policy=removal_policy,
+            auto_delete_objects=not retain_data,
         )
 
-        # ── DynamoDB: Feast online store ───────────────────────────────────
         # Feast serialises its own composite entity key into entity_id.
-        # On-demand billing → near-zero cost at idle, no capacity planning.
         self.online_table = dynamodb.Table(
             self,
             "OnlineStore",
@@ -76,5 +72,5 @@ class FeatureStoreConstruct(Construct):
             point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
                 point_in_time_recovery_enabled=True,
             ),
-            removal_policy=RemovalPolicy.DESTROY,
+            removal_policy=removal_policy,
         )

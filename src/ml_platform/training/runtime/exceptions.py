@@ -1,10 +1,4 @@
-"""
-training/runtime/exceptions.py
-==============================
-Exceptions specific to the ML Platform Training microservice.
-"""
-
-from ml_platform.exceptions import PlatformException
+from ml_platform.runtime.exceptions import PlatformException
 
 
 class TrainingException(PlatformException):
